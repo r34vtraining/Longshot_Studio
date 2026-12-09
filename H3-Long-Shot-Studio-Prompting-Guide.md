@@ -174,6 +174,14 @@ If the environment is the subject, its tag can come first after the camera descr
 - **Timing and visibility:** place a specific sound at the event that produces it. An off-screen line or sound may precede a visible reaction without bringing its source into the composition. Keep audio directions separate from visual staging.
 - **Delivery:** keep the shot number, chip, duration, Style Line, Studio settings and continuity notes outside the copyable generation prompt. A silent prompt still starts and ends with “No dialogue.”
 
+### Default Style Line
+
+Use this default Style Line for each shot, replacing the placeholders with the established time of day and lighting description. Keep it in its own copyable text box outside the shot prompt.
+
+~~~text
+Cinematic photoreal, shallow depth of field, (time of day), (lighting description). Restrained contrast, natural skin tones, subdued colors.
+~~~
+
 ## H3 Long Shot Studio: choosing a Shot's join chip
 
 These workflow definitions were supplied by the user. Use them when choosing the actual Studio chip. They supersede the older four-type shortcuts in historical scripts.
@@ -317,7 +325,7 @@ Read **H3-Long-Shot-Studio-Prompting-Guide.md** before drafting or revising H3 p
 - Give Context a dramatically different camera view; preserve eyelines and screen direction.
 - Omit wardrobe descriptions unless clothing is interacted with inside the visible crop.
 - Use incidental sounds alongside scripted dialogue; keep the music plan separate unless in-generation music is explicitly requested.
-- Put the shot number, chip, duration, Style Line, Studio settings and continuity notes outside the copyable prompt.
+- Put the shot number, chip, duration, Style Line, Studio settings and continuity notes outside the copyable prompt. Use the default Style Line with its time-of-day and lighting placeholders filled in.
 - Apply later episode methods over conflicting earlier instructions, and the latest user revision within each episode.
 - Historical source wording is archival. Adapt it to these current rules before using it for new generation.
 
