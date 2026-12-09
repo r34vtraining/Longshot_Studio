@@ -21,7 +21,7 @@ import tempfile
 import time
 
 SLUG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-STUDIO_VERSION = "0.28.8"
+STUDIO_VERSION = "0.33.0"
 AUDIO_EXTENSIONS = {"mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma"}
 IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "avif"}
 VIDEO_EXTENSIONS = {"mp4", "mov", "webm", "mkv", "m4v", "avi"}
@@ -135,6 +135,7 @@ class ProjectStore:
                     previous = json.load(fh).get("saved_at")
             except (OSError, ValueError):
                 pass
+            self._backup(slug, path)
         stamp = now_iso()
         while stamp == previous:          # every save gets a new version stamp
             time.sleep(0.000002)
@@ -152,6 +153,28 @@ class ProjectStore:
                 os.remove(tmp)
             raise
         return project["saved_at"]
+
+    BACKUP_EVERY_S = 300          # 0.29.3: a copy of the project file at most every 5 minutes
+    BACKUP_KEEP = 48              # the last 48 copies (4 hours of steady work, or more)
+
+    def backup_folder(self, slug):
+        return os.path.join(self.folder, "_backups", slug)
+
+    def _backup(self, slug, path):
+        """0.29.3: before a save replaces the file, a copy of it goes to _backups/<slug>/ when the
+        newest copy there is 5 minutes old or more, so earlier work can always be recovered."""
+        try:
+            folder = self.backup_folder(slug)
+            os.makedirs(folder, exist_ok=True)
+            copies = sorted(f for f in os.listdir(folder) if f.endswith(".json"))
+            if copies and time.time() - os.path.getmtime(os.path.join(folder, copies[-1])) < self.BACKUP_EVERY_S:
+                return
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            shutil.copy2(path, os.path.join(folder, f"{slug}-{stamp}.json"))
+            for old in copies[:max(0, len(copies) + 1 - self.BACKUP_KEEP)]:
+                os.remove(os.path.join(folder, old))
+        except OSError:
+            pass                  # a backup must never cost the save
 
     def create(self, name, project=None):
         slug = self.unique_slug(name)
@@ -436,7 +459,8 @@ CONTEXT_DIR = "context"
 _TAKE_FILE_RE = re.compile(r"[A-Za-z0-9_-]{1,160}\.safetensors")
 
 
-def context_frame(output_dir, input_dir, slug, prev, ffmpeg="ffmpeg", run=None, back=0, soft=False):
+def context_frame(output_dir, input_dir, slug, prev, ffmpeg="ffmpeg", run=None, back=0, soft=False,
+                  soft_size=0.5, soft_blur=5.0):
     """Context Continuity: the last frame of the Shot before (its take's clip,
     or a Clip Shot's video at its trim) as a PNG in the project's input folder,
     made once per take. Returns {file, subfolder} or None when there's nothing
@@ -478,12 +502,17 @@ def context_frame(output_dir, input_dir, slug, prev, ffmpeg="ffmpeg", run=None, 
     if soft:
         # 0.23.2: half the width and height (a quarter of the area: fewer tokens next to the reference
         # sheets) and blurred, so the place, its colour and light come through but no figure to copy
-        name = name[:-4] + "_soft.png"
+        # 0.28.13: how small and how blurred is adjustable (0.5 and 5 keep the old name and file)
+        soft_size = min(1.0, max(0.1, float(soft_size)))
+        soft_blur = min(40.0, max(0.0, float(soft_blur)))
+        same = abs(soft_size - 0.5) < 1e-6 and abs(soft_blur - 5.0) < 1e-6
+        name = name[:-4] + ("_soft.png" if same else f"_soft{round(soft_size * 100)}b{soft_blur:g}.png")
     dest = os.path.join(folder, name)
     if not os.path.isfile(dest) or os.path.getmtime(dest) < os.path.getmtime(src):
         os.makedirs(folder, exist_ok=True)
         tmp = dest + ".part.png"
-        vf = ["-vf", "scale=trunc(iw/4)*2:trunc(ih/4)*2:flags=area,gblur=sigma=5"] if soft else []
+        vf = ["-vf", f"scale=trunc(iw*{soft_size:.4f}/2)*2:trunc(ih*{soft_size:.4f}/2)*2:flags=area"
+                     + (f",gblur=sigma={soft_blur:g}" if soft_blur > 0 else "")] if soft else []
         res = run([ffmpeg, "-y", "-v", "error", *cmd_in, *vf, tmp])
         if getattr(res, "returncode", 1) != 0 or not os.path.isfile(tmp):
             return None
@@ -906,14 +935,139 @@ def _write_manifest(folder, data):
     os.replace(tmp, path)
 
 
+_JOURNAL = ".keep-journal.json"
+
+
+def files_in_use(paths):
+    """0.28.11: the files another program holds open so they can't be renamed or deleted
+    (Premiere with a clip on its timeline): each is renamed to a probe name and straight back."""
+    busy = []
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        probe = path + ".probe"
+        try:
+            os.replace(path, probe)
+        except OSError:
+            busy.append(os.path.basename(path))
+            continue
+        try:
+            os.replace(probe, path)
+        except OSError:
+            busy.append(os.path.basename(path))
+    return busy
+
+
+def _busy_error(busy):
+    names = ", ".join(busy[:4]) + (f" and {len(busy) - 4} more" if len(busy) > 4 else "")
+    return ValueError(f"{names} {'is' if len(busy) == 1 else 'are'} open in another program (Premiere?), "
+                      "so the export can't rename or replace it. Nothing was changed. Close it there "
+                      "(or import copies of the clips instead), then export again.")
+
+
+def _recover_keep(folder):
+    """A keep that stopped halfway: its renamed clips go back to their names (from the journal).
+    Leftovers of the old scheme (.keepN.mp4.part, no journal) are removed."""
+    jpath = os.path.join(folder, _JOURNAL)
+    if os.path.isfile(jpath):
+        try:
+            with open(jpath, "r", encoding="utf-8") as fh:
+                moves = json.load(fh)
+        except (OSError, ValueError):
+            moves = []
+        for tmp, old in moves if isinstance(moves, list) else []:
+            t, o = os.path.join(folder, str(tmp)), os.path.join(folder, str(old))
+            if _plain_file_name(str(tmp)) and _plain_file_name(str(old)) and os.path.isfile(t) and not os.path.exists(o):
+                try:
+                    os.replace(t, o)
+                except OSError:
+                    pass
+        try:
+            os.remove(jpath)
+        except OSError:
+            pass
+    for f in os.listdir(folder):
+        if re.fullmatch(r"\.keep\d+\.(mp4|mov)\.part", f):
+            try:
+                os.remove(os.path.join(folder, f))
+            except OSError:
+                pass
+
+
+# 0.33.0: the clips of bypassed Shots stay in Approved_Clips. Each hold is {shot, name, seed, keys}:
+# its clip is found by the manifest (the Shot's id or one of its clip keys) or, for a clip exported
+# before 0.33.0 with no record, by its name ("Shot NN – seed S"), and keeps its file, renamed only
+# when the Shot's number moved (and the new name is free).
+def _held_clips(folder, man, hold, variant="", taken=()):
+    """-> [(old name.mp4, new name.mp4, record)] for the clips in `folder` that bypassed Shots keep."""
+    holds = []
+    for h in hold or []:
+        if not isinstance(h, dict):
+            continue
+        name = _variant_name(str(h.get("name") or ""), variant) + ".mp4"
+        holds.append({"shot": str(h.get("shot") or ""), "name": name if _plain_file_name(name) else "",
+                      "seed": str(h.get("seed") or ""),
+                      "keys": {str(k) for k in (h.get("keys") or []) if isinstance(k, str) and k}})
+    if not holds:
+        return []
+    files = sorted(f for f in os.listdir(folder) if os.path.isfile(os.path.join(folder, f))
+                   and f.lower().endswith(".mp4") and _plain_file_name(f))
+    suf = EXPORT_VARIANTS.get(_variant(variant), "")
+    taken, used, out = set(taken), set(), []
+    for h in holds:
+        pick = None
+        for f in files:                       # by record first
+            rec = man.get(f) if isinstance(man.get(f), dict) else None
+            if f not in used and rec and ((h["shot"] and rec.get("shot") == h["shot"]) or rec.get("key") in h["keys"]):
+                pick = f
+                break
+        if pick is None and h["seed"] and h["seed"] != "auto":
+            pat = re.compile(r"Shot \d+ – seed " + re.escape(h["seed"]) + r"( R| FR)?" + re.escape(suf) + r"\.mp4")
+            for f in files:                   # a clip from before 0.33.0, by its name
+                rec = man.get(f) if isinstance(man.get(f), dict) else None
+                if f not in used and (not rec or not rec.get("shot")) and pat.fullmatch(f):
+                    pick = f
+                    break
+        if pick is None:
+            continue
+        used.add(pick)
+        new = h["name"] or pick
+        if new != pick and (new in taken or new in used or os.path.exists(os.path.join(folder, new))):
+            new = pick                        # the new name is taken: it keeps its old one
+        taken.add(new)
+        rec = dict(man.get(pick) or {}) if isinstance(man.get(pick), dict) else {}
+        rec["shot"] = h["shot"]
+        rec.setdefault("key", next(iter(sorted(h["keys"])), ""))
+        out.append((pick, new, rec))
+    return out
+
+
+def _move_held(folder, held):
+    """Rename the held clips whose number moved (.mp4 and its .mov), through temporary names."""
+    import uuid
+    tag, moves = uuid.uuid4().hex[:8], []
+    for i, (old, new, _rec) in enumerate(held):
+        if old == new:
+            continue
+        for ext in (".mp4", ".mov"):
+            src = os.path.join(folder, old[:-4] + ext)
+            if os.path.isfile(src):
+                tmp = os.path.join(folder, f".hold-{tag}-{i}{ext}.part")
+                os.replace(src, tmp)
+                moves.append((tmp, os.path.join(folder, new[:-4] + ext)))
+    for tmp, dest in moves:
+        os.replace(tmp, dest)
+
+
 def keep_upscaled(output_dir, slug, items, sig, prores=False, ffmpeg=None, input_dir=None, song=None, run=None,
-                  variant=""):
+                  variant="", hold=None):
     """Before an upscaled export: [{key, name, sig, asig, cut?, song_at?, song_len?}]
     wanted. A clip already upscaled from the same take with the same picture `sig`
     stays (renamed when its number changed); when only its sound changed (`asig`:
     the song on or off, or the song's place), its sound is mixed again with ffmpeg
     (0.13.3: from the song, or from the take's own clip), with no new upscale.
-    Everything else in the folder goes, so it matches the timeline.
+    Everything else in the folder goes, so it matches the timeline, except (0.33.0) the clips of
+    bypassed Shots (`hold`), which stay.
     Returns {"kept": [names], "todo": [keys still to upscale], "remixed": [names]}."""
     import subprocess
     run = run or (lambda cmd: subprocess.run(cmd, capture_output=True, timeout=900))
@@ -931,6 +1085,7 @@ def keep_upscaled(output_dir, slug, items, sig, prores=False, ffmpeg=None, input
     folder = approved_folder(output_dir, slug, variant)
     if not os.path.isdir(folder):
         return {"kept": [], "todo": [k for k, _, _, _ in want], "remixed": []}
+    _recover_keep(folder)                     # 0.28.11: a keep that stopped halfway is put back first
     song_path = None
     if song and ffmpeg:
         try:
@@ -966,18 +1121,68 @@ def keep_upscaled(output_dir, slug, items, sig, prores=False, ffmpeg=None, input
             keep.append((old, name, key, it))
         else:
             todo.append(key)
-    # rename through temporary names (numbers can shift by one)
-    moves = []
-    for i, (old, new, key, _it) in enumerate(keep):
+    # 0.28.11: nothing changes unless every file it touches is free: the clips that move to a new
+    # number, the ones that leave, and the ones whose sound is mixed again
+    keep_files = set()
+    for old, _new, _key, _it in keep:
         for ext in (".mp4", ".mov"):
-            src = os.path.join(folder, old[:-4] + ext)
-            if os.path.isfile(src):
-                tmp = os.path.join(folder, f".keep{i}{ext}.part")   # not a video: clearing leaves it
-                os.replace(src, tmp)
-                moves.append((tmp, os.path.join(folder, new[:-4] + ext)))
-    clear_approved(output_dir, slug, keep_work=False, variant=variant)
-    for tmp, dest in moves:
-        os.replace(tmp, dest)
+            keep_files.add(old[:-4] + ext)
+    kept_old = {old for old, _n, _k, _i in keep}
+    held = [x for x in _held_clips(folder, man, hold, variant, taken={n for _k, n, _s, _i in want})
+            if x[0] not in kept_old]
+    for old, _new, _rec in held:
+        for ext in (".mp4", ".mov"):
+            keep_files.add(old[:-4] + ext)
+    stale = [f for f in os.listdir(folder) if os.path.isfile(os.path.join(folder, f))
+             and f.lower().endswith((".mp4", ".mov")) and f not in keep_files]
+    renames = [(old, new) for old, new, _k, _i in keep if old != new]
+    remix = [new for old, new, _k, it in keep if str(it.get("asig") or "") != str((man.get(old) or {}).get("asig") or "")]
+    touched = {os.path.join(folder, f) for f in stale}
+    for old, new in renames:
+        for ext in (".mp4", ".mov"):
+            touched.add(os.path.join(folder, old[:-4] + ext))
+            touched.add(os.path.join(folder, new[:-4] + ext))
+    for old, new, _k, it in keep:
+        if new in remix:
+            touched.add(os.path.join(folder, old))
+    for old, new, _rec in held:
+        if old != new:
+            for ext in (".mp4", ".mov"):
+                touched.add(os.path.join(folder, old[:-4] + ext))
+    busy = files_in_use(sorted(touched))
+    if busy:
+        raise _busy_error(busy)
+    # only the clips whose number changed move, through temporary names, with a journal so a
+    # stop halfway can be put back; the clips that keep their names aren't touched
+    import uuid
+    tag = uuid.uuid4().hex[:8]
+    plan = []
+    for i, (old, new) in enumerate(renames):
+        for ext in (".mp4", ".mov"):
+            if os.path.isfile(os.path.join(folder, old[:-4] + ext)):
+                plan.append((f".keep-{tag}-{i}{ext}.part", old[:-4] + ext, new[:-4] + ext))
+    jpath = os.path.join(folder, _JOURNAL)
+    done = []
+    try:
+        if plan:
+            with open(jpath, "w", encoding="utf-8") as fh:
+                json.dump([[t, o] for t, o, _n in plan], fh)
+        for tmp, old, _new in plan:
+            os.replace(os.path.join(folder, old), os.path.join(folder, tmp))
+            done.append((tmp, old))
+        for f in stale:
+            os.remove(os.path.join(folder, f))
+        _write_manifest(folder, {})
+        for tmp, _old, new in plan:
+            os.replace(os.path.join(folder, tmp), os.path.join(folder, new))
+        if os.path.isfile(jpath):
+            os.remove(jpath)
+        _move_held(folder, held)
+    except OSError as err:
+        _recover_keep(folder)                 # the moved clips go back to their names
+        raise ValueError(f"Getting Approved_Clips ready failed ({err}). Close any program using its "
+                         "files, then export again.") from None
+    shutil.rmtree(os.path.join(approved_folder(output_dir, slug), _WORK_DIR), ignore_errors=True)
     new_man, remixed = {}, []
     for old, new, key, it in keep:
         rec = dict(man.get(old) or {})
@@ -987,6 +1192,8 @@ def keep_upscaled(output_dir, slug, items, sig, prores=False, ffmpeg=None, input
             remixed.append(new)
         rec.update(key=key, sig=sig_of.get(key, sig), asig=asig)
         rec["prores"] = os.path.isfile(os.path.join(folder, new[:-4] + ".mov"))
+        new_man[new] = rec
+    for _old, new, rec in held:
         new_man[new] = rec
     _write_manifest(folder, new_man)
     return {"kept": [new for _, new, _, _ in keep], "todo": todo, "remixed": remixed}
@@ -1220,10 +1427,10 @@ def _export_name(name, ext):
     return out
 
 
-def copy_approved(output_dir, slug, items, ffmpeg=None, input_dir=None, song=None, run=None):
+def copy_approved(output_dir, slug, items, ffmpeg=None, input_dir=None, song=None, run=None, hold=None):
     """[{key, name, cut?, song_at?, song_len?}] -> clips/<key>.mp4 as
     Approved_Clips/<name>.mp4 (the folder is emptied first, so it matches the
-    timeline). Returns the names. 0.9.0: `cut` {start, dur} (seconds into the clip)
+    timeline; 0.33.0: bypassed Shots' clips (`hold`) stay). Returns the names. 0.9.0: `cut` {start, dur} (seconds into the clip)
     exports what the film shows of a trimmed Shot, encoded again frame-exactly;
     with `song` {file, subfolder} and song_at / song_len the clip carries the song."""
     import subprocess
@@ -1245,15 +1452,32 @@ def copy_approved(output_dir, slug, items, ffmpeg=None, input_dir=None, song=Non
             raise ValueError(f"The clip for {it.get('name') or key} isn't there yet.")
         cut = it.get("cut") if isinstance(it.get("cut"), dict) else None
         sng = (float(it["song_at"]), float(it["song_len"])) if song_path and it.get("song_len") else None
-        plan.append((src, _export_name(str(it.get("name") or ""), ".mp4"), cut, sng))
+        plan.append((src, _export_name(str(it.get("name") or ""), ".mp4"), cut, sng,
+                     {"key": key, "shot": str(it.get("shot") or "")}))
     if not plan:
         raise ValueError("No approved clips to export.")
-    if any(c or g for _, _, c, g in plan) and not ffmpeg:
+    if any(c or g for _, _, c, g, _r in plan) and not ffmpeg:
         raise ValueError("ffmpeg isn't available, so trimmed clips (or the song) can't be exported.")
     folder = approved_folder(output_dir, slug)
     os.makedirs(folder, exist_ok=True)
-    clear_approved(output_dir, slug)
-    for src, name, cut, sng in plan:
+    busy = files_in_use([os.path.join(folder, f) for f in os.listdir(folder)
+                         if f.lower().endswith((".mp4", ".mov"))])      # 0.28.11
+    if busy:
+        raise _busy_error(busy)
+    man = _read_manifest(folder)
+    held = _held_clips(folder, man, hold, taken={n for _s, n, _c, _g, _r in plan})
+    held_files = {old[:-4] + ext for old, _n, _r in held for ext in (".mp4", ".mov")}
+    _write_manifest(folder, {})
+    for f in os.listdir(folder):              # (clear_approved, but the held clips stay)
+        path = os.path.join(folder, f)
+        if os.path.isfile(path) and f.lower().endswith((".mp4", ".mov")) and f not in held_files:
+            os.remove(path)
+    shutil.rmtree(os.path.join(folder, _WORK_DIR), ignore_errors=True)
+    _move_held(folder, held)
+    new_man = {new: rec for _o, new, rec in held}
+    new_man.update({name: rec for _s, name, _c, _g, rec in plan})
+    _write_manifest(folder, new_man)
+    for src, name, cut, sng, _rec in plan:
         dest = os.path.join(folder, name)
         if not cut and not sng:
             shutil.copy2(src, dest)
@@ -1275,7 +1499,7 @@ def copy_approved(output_dir, slug, items, ffmpeg=None, input_dir=None, song=Non
             err = getattr(res, "stderr", b"") or b""
             raise RuntimeError(f"Exporting {name} failed: " +
                                (err.decode("utf-8", "replace") if isinstance(err, bytes) else str(err))[-400:])
-    return [name for _, name, _, _ in plan]
+    return [name for _, name, _, _, _ in plan]
 
 
 def _work_path(output_dir, slug, entry):
@@ -1319,11 +1543,15 @@ def mux_approved(output_dir, slug, items, ffmpeg="ffmpeg", run=None, sig=None, v
     os.makedirs(folder, exist_ok=True)
     if sig is None:
         clear_approved(output_dir, slug, keep_work=True, variant=variant)
+    busy = files_in_use([os.path.join(folder, n + ext) for n, _v, _w, _m in plan for ext in (".mp4", ".mov")])
+    if busy:                                  # 0.28.11: a clip of the same name open elsewhere
+        raise _busy_error(busy)
     man = _read_manifest(folder) if sig is not None else {}
     nm = lambda it: _variant_name(str((it or {}).get("name") or ""), variant)   # noqa: E731
     keys = {nm(it): str((it or {}).get("key") or "") for it in items or []}
     sigs = {nm(it): str((it or {}).get("sig") or sig or "") for it in items or []}
     asigs = {nm(it): str((it or {}).get("asig") or "") for it in items or []}
+    shots = {nm(it): str((it or {}).get("shot") or "") for it in items or []}
     out = []
     for name, video, wav, master in plan:
         for src, ext, acodec, extra in ((video, ".mp4", ["aac", "-b:a", "256k"], ["-movflags", "+faststart"]),
@@ -1343,7 +1571,7 @@ def mux_approved(output_dir, slug, items, ffmpeg="ffmpeg", run=None, sig=None, v
             out.append(name + ext)
         if sig is not None and keys.get(name):
             man[name + ".mp4"] = {"key": keys[name], "sig": sigs.get(name) or sig, "asig": asigs.get(name, ""),
-                                  "prores": bool(master)}
+                                  "prores": bool(master), "shot": shots.get(name, "")}
     if sig is not None:
         _write_manifest(folder, man)
     if cleanup:

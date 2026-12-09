@@ -422,6 +422,62 @@ def live_retention(project: dict, text, warnings=None) -> str:
     return "\n".join(out).strip()
 
 
+# ---------------------------------------------------------------------------
+# 0.29.0: retention on the cards. Each picture or video card can carry a retention marker; a Shot
+# gets one retention_analysis line for each such card its own text names (as the official r2v
+# guide writes them: "<Label> (appears in [Shot 1]): marker - what is kept"), so a card a Shot
+# doesn't mention is never announced to it. A card the Style line names is in every Shot's lines.
+# ---------------------------------------------------------------------------
+
+RETENTION_MARKERS = ("fully_preserved", "partially_preserved", "attribute_transfer", "weak_reference")
+RETENTION_WHAT = {
+    "fully_preserved": "identity, appearance, colours and materials kept exactly as in its reference.",
+    "partially_preserved": "recognisably the same as its reference; angle, pose and small details may change.",
+    "attribute_transfer": "only its look (style, colours, lighting) carries over; none of its content.",
+    "weak_reference": "loose guidance only; the shot may differ from it.",
+}
+
+
+def _label_tag(x) -> str:
+    x = re.sub(r"[<>]", "", str(x or "")).strip()
+    return f"<{x}>" if x else ""
+
+
+def card_retentions(project: dict) -> list:
+    """[(<Label>, line)] for the cards that are on and have a retention marker, in card order."""
+    out = []
+    for k, c in enumerate(active_cast(project)):
+        mk = c.get("retention")
+        if mk in RETENTION_MARKERS:
+            tag = _label_tag(c.get("label")) or picture_label(k)
+            out.append((tag, mk))
+    vlabels = video_labels(project)
+    for v in active_videos(project):
+        mk = v.get("retention")
+        if mk in RETENTION_MARKERS:
+            tag = _label_tag(v.get("label")) or vlabels[str(v.get("id"))][0]
+            out.append((tag, mk))
+    return out
+
+
+def retention_for(project: dict, text: str, shared: bool) -> str:
+    """The card retention lines for one Shot's text (shared=False) or for the Style line (shared=True):
+    the cards it names, minus any the Style panel's own Retention text already covers."""
+    style = project.get("style") or {}
+    own = str(style.get("retention") or "").lower()
+    where = str(style.get("style_line") or "").lower()
+    low = str(text or "").lower()
+    lines = []
+    for tag, mk in card_retentions(project):
+        t = tag.lower()
+        if t in own:
+            continue                     # written by hand in the Style panel: that line wins
+        in_style = t in where
+        if (shared and in_style) or (not shared and not in_style and t in low):
+            lines.append(f"{tag} (appears in [Shot 1]): {mk} - {RETENTION_WHAT[mk]}")
+    return "\n".join(lines)
+
+
 _PLACE_WORDS = re.compile(r"^(scene|location|place|room|set|background|bg|environment|env|interior|exterior|plate|"
                           r"backdrop|landscape|street|house|castle|tower|hall|forest)", re.I)
 
@@ -1022,7 +1078,7 @@ FACE_DEFAULTS = {"on": True, "model": None, "steps": 10, "denoise": 0.3, "shift_
                  "turbo": {"on": False, "lora": None, "strength": 1.0},
                  "max_face": 150, "which": "all", "work": 640, "padding": 0.8, "follow": "auto",
                  "mask": 1.0, "feather": 0.3, "color": 1.0, "hold_audio": True, "seed": 0,
-                 "describe": "", "cast": None}
+                 "describe": "", "cast": None, "fade": 0.4, "ref_h": 0}
 FACE_FOLLOW = ("auto", "fixed", "follow")
 FACE_WHICH = ("all", "largest")
 FACE_CLIP_SUFFIX = "__face"
@@ -1051,9 +1107,10 @@ def face_prompt(with_ref=False, label="the person", describe=""):
 
 
 def face_identity(project: dict, f: dict):
-    """The Cast member whose picture is the face's identity (ref2va only), or None."""
+    """The Cast member whose picture is the face's identity, or None. 0.32.2: with any H3 model
+    (fl2va takes reference pictures too, as on the Video side)."""
     cid = f.get("cast")
-    if not cid or "fl2v" in str(f.get("model") or "").lower():
+    if not cid:
         return None
     for c in project.get("cast") or []:
         if isinstance(c, dict) and str(c.get("id")) == str(cid) and c.get("image") and not c.get("bypassed"):
@@ -1117,6 +1174,9 @@ def face_settings(project: dict, env: "Env | None" = None, strict: bool = True):
     f["shift_video"] = _num(f.get("shift_video", 4), "Face refine video shift", 0.01, 100)
     f["shift_audio"] = _num(s.get("shift_audio", 3), "Audio shift", 0.01, 100)
     f["max_face"] = int(_num(f.get("max_face", 150), "Face size", 8, 4096, int))
+    # 0.32.0 (Long Shot 1.13.0): a gradual limit, and the limit kept for a video height (ref_h)
+    f["fade"] = _num(f.get("fade", 0.4) or 0, "Face size fade", 0.0, 0.9)
+    f["ref_h"] = int(_num(f.get("ref_h", 0) or 0, "Face size height", 0, 8192, int))
     f["work"] = int(_num(f.get("work", 640), "Close-up size", 256, 1536, int)) // 32 * 32
     f["padding"] = _num(f.get("padding", 0.8), "Room around the face", 0.2, 3.0)
     f["mask"] = _num(f.get("mask", 1.0), "Mask size", 0.5, 2.5)
@@ -1144,6 +1204,7 @@ def face_settings(project: dict, env: "Env | None" = None, strict: bool = True):
                         f["work"], bool(f.get("hold_audio", True))])
     f["key"] = "x" + hashlib.sha1(ident.encode()).hexdigest()[:12]
     f["sig"] = hashlib.sha1(json.dumps([f["key"], f["text"], f["seed"], f["max_face"], f["which"],
+                                        round(f["fade"], 3), f["ref_h"],
                                         round(f["padding"], 3), f["follow"], round(f["mask"], 3),
                                         round(f["feather"], 3), round(f["color"], 3),
                                         (who or {}).get("image")]).encode()).hexdigest()[:12]
@@ -1211,9 +1272,18 @@ def _face_node(g, nid, project, f, env, images, latent, skip=None, title="Face r
         extra["skip"] = json.dumps([[int(a), int(b)] for a, b in skip])
     if regions:
         extra["regions"] = regions
+    max_face = f["max_face"]
+    if env is not None and env.longshot_at_least(1, 13, 0):
+        extra["fade"] = f.get("fade", 0.4)
+        if f.get("ref_h"):
+            extra["size_ref"] = f["ref_h"]
+    elif f.get("ref_h"):
+        # an older Long Shot: the limit in the render's own pixels, as a hard limit
+        h = output_size((project.get("settings") or {}).get("megapixels", 0.6), (project.get("settings") or {}).get("aspect", "16:9"))[1]
+        max_face = max(8, int(round(max_face * h / f["ref_h"])))
     return g.add(nid, "MiniMaxH3FaceRefine", title, images=images, latent=latent, model=m["model"],
                  clip=m["clip"], vae=m["vae"], noise=m["noise"], sampler=m["sampler"], sigmas=m["sigmas"],
-                 text=text if text else f["text"], max_face=f["max_face"], which=f["which"], work_size=f["work"],
+                 text=text if text else f["text"], max_face=max_face, which=f["which"], work_size=f["work"],
                  padding=f["padding"], follow=f["follow"], mask_scale=f["mask"], feather=f["feather"],
                  color_match=f["color"], hold_audio=bool(f.get("hold_audio", True)), max_window=362,
                  cache_name=project_slug(project), cache_key=f["key"], detect_every=2, enabled=True, **extra)
@@ -1758,7 +1828,7 @@ def build_prompt(project: dict, *, upto=None, dry_run: bool = False,
         if not lock:
             # Frame anchors (Long Shot 1.6.7): the image at the join before this Shot and
             # the one after it. Each is this Shot's next <Picture N>, after the Cast.
-            a0, a1 = frame_anchors(project, shot)
+            a0, a1 = frame_anchors(project, shot) if not shot.get("loop") else (None, None)   # 0.30.0: a Loop has none
             pic = len(cast)
             lead, tail = "", ""
             for key, item in (("start_image", a0), ("end_image", a1)):
@@ -1798,7 +1868,10 @@ def build_prompt(project: dict, *, upto=None, dry_run: bool = False,
                     if msg not in warnings:
                         warnings.append(msg)
                 else:
-                    own_retention = (f"<Picture {pic}> (reference for [Shot 1]): partially_preserved - the same "
+                    # 0.28.14: the marker is a project setting (partially_preserved, reference, weak_reference)
+                    mk = str(s.get("context_retention") or "partially_preserved")
+                    mk = mk if mk in ("partially_preserved", "reference", "weak_reference") else "partially_preserved"
+                    own_retention = (f"<Picture {pic}> (reference for [Shot 1]): {mk} - the same "
                                      "location and lighting (setting, layout, props, light direction and colour), "
                                      "seen from a new camera angle; no character appearance comes from it; not a "
                                      "frame anchor.")
@@ -1816,9 +1889,71 @@ def build_prompt(project: dict, *, upto=None, dry_run: bool = False,
                 warnings.append(f"Shot {n} starts before the song (Start plus the sync nudge); "
                                 "its song slice starts at the song's beginning.")
             inputs["song_at"] = round(max(0.0, at), 4)
+        # 0.29.0: the card retention lines for the cards this Shot names
+        cards_ret = retention_for(project, shot.get("text", ""), shared=False)
+        if cards_ret and not env.shot_takes("retention"):
+            cards_ret = ""
+            msg = "Update H3 Long Shot (1.6.9 or later) for the cards' retention markers."
+            if msg not in warnings:
+                warnings.append(msg)
+        own_retention = "\n".join(x for x in (cards_ret, own_retention) if x)
         if own_retention:
             inputs["retention"] = own_retention       # Long Shot 1.6.9: this Shot's own lines
         # Long Shot 1.10.0: handoff care on a Continuous join (the film's settings on every such Shot)
+        # 0.29.2 (Long Shot 1.11.0): a Context / 180° / Cutaway Shot colour-locked to the Shot its frame
+        # comes from (Frame from, 180° 2 back, else the Shot before, past cutaways)
+        if shot.get("join") == "context" and not lock and shot.get("colour_lock") and env.shot_takes("colour_from"):
+            allx = active_shots(project)
+            ids_all = [str(x.get("id")) for x in allx]
+            me = ids_all.index(str(shot.get("id"))) if str(shot.get("id")) in ids_all else -1
+            src = None
+            if shot.get("context_src"):
+                src = next((x for x in allx if str(x.get("id")) == str(shot.get("context_src"))), None)
+            elif me > 0:
+                k = me - 1
+                if not shot.get("cutaway"):
+                    while k > 0 and allx[k].get("cutaway"):
+                        k -= 1
+                src = allx[k]
+            hc = _num(s.get("handoff_colour", 1.0), "Colour lock", 0, 1)
+            if src is not None and hc > 0:
+                # its take on disk when it has one (works for a Shot rendered on its own), else its id
+                # (it renders earlier in this same run)
+                tk = str(src.get("take") or "")
+                ref = tk if tk and src.get("status") != "queued" and TAKE_NAME_RE.fullmatch(tk) else str(src.get("id") or "")
+                if ref:
+                    inputs["colour_lock"] = hc
+                    inputs["colour_from"] = ref
+        # 0.30.0 (Long Shot 1.12.0): a Loop opens and ends on the same frames: the opening of the
+        # take it had when Loop was chosen, or of a first render of its own
+        if shot.get("loop") and not lock:
+            # 0.30.1 (Long Shot 1.12.1): loop back to another Shot: ends on that Shot's take's opening
+            to = None
+            if shot.get("loop_to"):
+                allx = active_shots(project)
+                ids_all = [str(x.get("id")) for x in allx]
+                me = ids_all.index(str(shot.get("id"))) if str(shot.get("id")) in ids_all else -1
+                k = ids_all.index(str(shot.get("loop_to"))) if str(shot.get("loop_to")) in ids_all else -1
+                if 0 <= k < me and allx[k].get("kind") != "clip":
+                    to = allx[k]
+            tk = str((to or {}).get("take") or "")
+            if to is not None and not (tk and to.get("status") != "queued" and TAKE_NAME_RE.fullmatch(tk)):
+                raise BuildError(f"Shot {n} loops back to a Shot that isn't rendered yet. Render that Shot first.")
+            if to is not None and not env.shot_takes("loop_to"):
+                raise BuildError("Looping back to another Shot needs H3 Long Shot 1.12.1 or later.")
+            if to is None and join != "cut":
+                join = inputs["join"] = "cut"        # a Loop on itself starts fresh
+            if env.shot_takes("loop"):
+                inputs["loop"] = True
+                src = str(shot.get("loop_src") or "")
+                if to is not None:
+                    inputs["loop_to"] = tk
+                elif src and TAKE_NAME_RE.fullmatch(src):
+                    inputs["loop_from"] = src
+            else:
+                msg = "Loop needs H3 Long Shot 1.12.0 or later; until then a Loop Shot renders as a Cut."
+                if msg not in warnings:
+                    warnings.append(msg)
         # 0.27.8: per Shot: Colour lock and Refresh handoff are each a tick; unticked, nothing changes
         if join == "bridge" and n > 1 and not lock and (shot.get("colour_lock") or shot.get("tail_refresh")) \
                 and env.shot_takes("colour_lock"):
@@ -1862,7 +1997,8 @@ def build_prompt(project: dict, *, upto=None, dry_run: bool = False,
         subject_definitions="", task_type=types[0] if types[0] != "-" else "reference generation",
         task_type_2=types[1], task_type_3=types[2],
         summary=style.get("summary", ""),
-        retention_analysis="\n".join(x for x in [live_retention(project, style.get("retention"), warnings),
+        retention_analysis="\n".join(x for x in [retention_for(project, "", shared=True),
+                                                  live_retention(project, style.get("retention"), warnings),
                                                   song_retention(project) if songref else "", *voice_retention(project)] if x),
         style_line=style.get("style_line", ""), detailed_description="",
         overall_soundscape=style.get("soundscape", ""),

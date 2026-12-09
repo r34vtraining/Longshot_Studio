@@ -1487,3 +1487,162 @@ select option, select optgroup { background-color: var(--field); color: var(--te
 
 /* 0.28.4: the reroll dot on a Shot under review */
 .sdot.sdot-reroll { font-size: 15px; line-height: 1; }
+
+/* 0.28.13 */
+.ctx-soft-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 8px; }
+
+/* 0.29.0: a card's retention marker */
+.card .ret-pick { width: 100%; margin-top: 6px; font-size: 12px; padding: 3px 6px; background: var(--field); border: 1px solid var(--field-line); border-radius: 6px; color: var(--text); }
+
+/* 0.29.1: Retention's box and its Move to cards note share the second column */
+.ret-cell { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.ret-cell textarea { width: 100%; }
+.ret-move { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* ==========================================================================
+   0.31.0 — visual polish: tokens, icons, tooltips, toasts, motion, the rendering light
+   ========================================================================== */
+:root {
+  --r-sm: 6px; --r-md: 8px; --r-lg: 10px; --r-pill: 999px;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  --t-fast: .14s;
+  --shadow-1: 0 1px 0 rgba(255,255,255,.02) inset, 0 6px 20px rgba(0,0,0,.18);
+  --shadow-2: 0 12px 32px rgba(0,0,0,.45);
+}
+::selection { background: rgba(240,180,90,.28); }
+* { scrollbar-width: thin; scrollbar-color: #3A3D44 transparent; }
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-thumb { background: #34373D; border-radius: 10px; border: 2px solid transparent; background-clip: padding-box; }
+*::-webkit-scrollbar-thumb:hover { background: #474A52; background-clip: padding-box; }
+*::-webkit-scrollbar-track { background: transparent; }
+
+/* one set of radii, borders and hover states */
+.panel { border-radius: var(--r-lg); box-shadow: var(--shadow-1); }
+.shot { border-radius: var(--r-md); }
+.ghost, .icon, .stop, .project-pick select { border-radius: var(--r-sm); }
+.primary { border-radius: var(--r-md); }
+.join-chip { border-radius: var(--r-pill); display: inline-flex; align-items: center; gap: 5px; }
+button, .ghost, .icon, .primary, .stop, .join-chip, .shot, .q-row, .toast-act,
+input, select, textarea { transition: background-color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease),
+  color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease), opacity var(--t-fast) var(--ease); }
+.ghost:hover { border-color: var(--line-4); }
+.primary:active:not(:disabled), .ghost:active:not(:disabled), .icon:active:not(:disabled) { transform: translateY(.5px); }
+input:not([type=checkbox]):not([type=radio]):not([type=range]):hover, select:hover, textarea:hover { border-color: var(--line-4); }
+input:not([type=checkbox]):not([type=radio]):not([type=range]):focus, select:focus, textarea:focus { border-color: var(--amber-line); }
+.shot:not(.review):not(.off):not(.rendering):hover { border-color: var(--line-3); }
+[tabindex]:focus-visible, .join-chip:focus-visible, summary:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+.join-chip.j-loop { color: #9FE0C2; border-color: #2E5C48; background: rgba(159,224,194,.07); }
+
+/* 1. line icons (polish.js swaps the text symbols for these) */
+.ic { display: inline-flex; width: 1.05em; height: 1.05em; vertical-align: -.17em; flex: none; }
+.ic svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.ic-play svg, .ic-back svg, .ic-pause svg, .ic-stop svg { fill: currentColor; }
+.ic-first svg path:first-child, .ic-last svg path:first-child { fill: currentColor; }
+.icon .ic { width: 15px; height: 15px; vertical-align: 0; }
+.icon.lg .ic { width: 17px; height: 17px; }
+.join-chip .ic { width: 12px; height: 12px; vertical-align: 0; }
+.flag .ic { width: 12px; height: 12px; vertical-align: -.15em; }
+.chev .ic, .fold .ic { width: 14px; height: 14px; }
+.ghost .ic + *, .ghost .ic { margin-right: 0; }
+
+/* 2. tooltips */
+.ls-tip { position: fixed; z-index: 1000; max-width: 320px; padding: 7px 10px; border-radius: var(--r-md);
+  background: #1F2125; color: var(--text); border: 1px solid var(--line-3); box-shadow: var(--shadow-2);
+  font-size: 12px; line-height: 1.45; white-space: pre-line; overflow-wrap: anywhere; pointer-events: none; }
+.ls-tip.long { max-width: 420px; }
+.ls-tip.in { animation: ls-tip-in .12s var(--ease); }
+.ls-tip[data-side="above"].in { animation-name: ls-tip-in-up; }
+@keyframes ls-tip-in { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
+@keyframes ls-tip-in-up { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+
+/* 3. toasts: a stack, newest in front */
+.toasts { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 12;
+  width: min(520px, calc(100vw - 32px)); height: 0; transition: height .22s var(--ease); }
+.toast-item { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center; gap: 10px;
+  padding: 10px 10px 10px 14px; border-radius: var(--r-lg); background: #222428; border: 1px solid var(--line-3);
+  box-shadow: var(--shadow-2); font-size: 13px; transform-origin: 50% 100%;
+  transition: transform .24s var(--ease), opacity .2s var(--ease); animation: ls-toast-in .24s var(--ease); }
+.toast-item.behind > * { opacity: 0; transition: opacity .15s; }
+.toast-item.leaving { opacity: 0 !important; transform: translateY(8px) scale(.97) !important; }
+.toast-ico { width: 16px; height: 16px; flex: none; color: #8FD3F0; }
+.toast-ico svg { width: 100%; height: 100%; display: block; }
+.toast-item.t-ok .toast-ico { color: var(--ok); }
+.toast-item.t-warn { border-color: #5A3A2A; }
+.toast-item.t-warn .toast-ico { color: #FF9C84; }
+.toast-msg { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.toast-item .toast-act { margin-left: 4px; flex: none; }
+.toast-x { flex: none; width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; padding: 0;
+  background: transparent; border: 0; border-radius: var(--r-sm); color: var(--dim); }
+.toast-x:hover { background: #2E3036; color: var(--text); }
+@keyframes ls-toast-in { from { opacity: 0; transform: translateY(14px) scale(.98); } }
+
+/* 4. motion */
+@keyframes ls-enter { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes ls-unfold { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+@keyframes ls-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes ls-pop { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
+@keyframes ls-drop { from { opacity: 0; transform: translateY(-4px) scale(.98); } to { opacity: 1; transform: none; } }
+.ls-enter { animation: ls-enter .22s var(--ease); }
+.shot-body.ls-open { animation: ls-unfold .2s var(--ease); }
+.modal:not([hidden]) { animation: ls-fade .16s var(--ease); }
+.modal:not([hidden]) > .dialog { animation: ls-pop .2s var(--ease); }
+.menu:not([hidden]) { animation: ls-drop .14s var(--ease); transform-origin: top left; }
+.change-note:not([hidden]) { animation: ls-enter .22s var(--ease); }
+
+/* 5. the light that runs round a rendering Shot (and the running queue row) */
+@property --ls-ang { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+.q-row { position: relative; border-radius: var(--r-sm); }
+.shot.rendering { border-color: var(--amber-line); box-shadow: 0 0 22px rgba(240,180,90,.08); }
+.shot.queued:not(.review):not(.off) { border-color: #3B3324; }
+@keyframes ls-beam { to { --ls-ang: 360deg; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .ls-enter, .shot-body.ls-open, .modal:not([hidden]), .modal:not([hidden]) > .dialog, .menu:not([hidden]),
+  .change-note:not([hidden]), .ls-tip.in, .toast-item { animation: none !important; }
+  .toast-item, .toasts { transition: none !important; }
+}
+
+/* 0.31.1 — dragging a Shot: the cards part where it will land */
+#shots .drop-before, #shots .drop-after { box-shadow: none; }
+.drop-gap { flex: none; height: 0; border-radius: var(--r-md); border: 1.5px dashed var(--amber-line);
+  background: repeating-linear-gradient(135deg, rgba(240,180,90,.05) 0 8px, transparent 8px 16px);
+  transition: height .18s var(--ease), opacity .18s var(--ease); box-sizing: border-box; }
+.drop-gap.closing { opacity: 0; border-width: 0; }
+.drag-label { position: fixed; z-index: 1001; pointer-events: none; padding: 5px 10px; border-radius: var(--r-pill);
+  background: #2A2416; color: var(--amber-lt); border: 1px solid var(--amber-line); font-size: 12px; white-space: nowrap;
+  box-shadow: var(--shadow-2); }
+#shots .shot.dragging, #shots .clip-card.dragging { opacity: .4; }
+@keyframes ls-landed { 0% { box-shadow: 0 0 0 2px var(--amber), 0 0 26px rgba(240,180,90,.35); transform: scale(1.01); }
+  100% { box-shadow: 0 0 0 0 transparent, 0 0 0 transparent; transform: none; } }
+.ls-landed { animation: ls-landed .7s var(--ease); }
+@media (prefers-reduced-motion: reduce) { .drop-gap { transition: none; } .ls-landed { animation: none; } }
+
+/* 0.31.2: the rendering light on the Shot's block in the preview timeline too */
+.tl-block.rendering .tl-pick { border-color: var(--amber-line); }
+
+
+/* 0.31.3: the rendering light: a streak that runs the border at an even speed (polish.js adds the ring) */
+.ls-ring { position: absolute; inset: -1px; border-radius: inherit; padding: 1.5px; pointer-events: none; z-index: 2;
+  overflow: hidden; --ls-size: 90px; --ls-r: 8px;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor; mask-composite: exclude; }
+.q-row > .ls-ring { --ls-size: 56px; --ls-r: 6px; }
+.tl-block > .ls-ring { inset: 0 1px; border-radius: 5px; --ls-size: 34px; --ls-r: 5px; }
+.ls-streak { position: absolute; top: 0; left: 0; width: var(--ls-size); aspect-ratio: 1;
+  offset-path: rect(0 auto auto 0 round var(--ls-r)); offset-anchor: 100% 50%;
+  background: linear-gradient(to left, #FFE7C2, var(--amber) 22%, rgba(240,180,90,.35) 60%, transparent);
+  animation: ls-streak 2.4s linear infinite; }
+@keyframes ls-streak { from { offset-distance: 0%; } to { offset-distance: 100%; } }
+@media (prefers-reduced-motion: reduce) {
+  .ls-streak { display: none; }
+  .ls-ring { -webkit-mask: none; mask: none; padding: 0; border: 1.5px solid var(--amber); }
+}
+
+/* 0.31.5: approve a reviewed Shot while another renders */
+.busy-approve { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.busy-approve .approve { color: var(--green); border-color: var(--green-dot); }
+.busy-approve .approve:hover { background: var(--green-bg); }
+
+/* 0.32.1: a Shot rendering again shows its last finished take, marked as the earlier one */
+.tl-block.prior .tl-pick { opacity: .75; border-style: dashed; }

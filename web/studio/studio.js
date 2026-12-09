@@ -120,6 +120,8 @@ const DEFAULT_SETTINGS = {
   loras: [0, 1, 2].map(() => ({ on: false, name: null, strength: 1.0 })),
   steps: 8, megapixels: 0.6, aspect: "16:9", ref_image_size: "match", ref_resize_px: 1500,
   context_frame: "soft",            // 0.23.2: the frame a Context / Cutaway Shot gets: soft | full | off
+  context_soft_size: 0.5, context_soft_blur: 5,     // 0.28.13: Small + soft: share of the width, blur
+  context_retention: "partially_preserved",          // 0.28.14: the frame's retention marker
   sampler: "er_sde", scheduler: "beta", overlap: 22, seed: 1722, seed_mode: "increment",
   // 0.27.0 (Long Shot 1.10.0): handoff care on Continuous joins: colour lock 0-1, tail refresh denoise (0 off), its steps
   handoff_colour: 1, handoff_refresh: 0.25, handoff_steps: 4,
@@ -135,7 +137,8 @@ const DEFAULT_SETTINGS = {
   face: { on: true, model: null, steps: 10, denoise: 0.3, shift_video: 4,
     turbo: { on: false, lora: null, strength: 1.0 },
     max_face: 150, which: "all", work: 640, padding: 0.8, follow: "auto", mask: 1.0, feather: 0.3,
-    color: 1.0, hold_audio: true, seed: 0, describe: "", cast: null },
+    color: 1.0, hold_audio: true, seed: 0, describe: "", cast: null,
+    fade: 0.4 },          // 0.32.0: a gradual size limit (Long Shot 1.13.0); ref_h set by normalize
   // 0.20.0: Images (MiniMax-H3-Image, ComfyUI 0.44.0+): the picture model, its VAE, and the optional
   // Qwen3.5 prompt expander; the text encoder is the video one (settings.clip)
   image: { model: "", vae: "", expander: "", steps: 6, cfg: 1, sampler: "euler", scheduler: "simple",
@@ -155,7 +158,8 @@ function normalize(p) {
     role: c.role || "appearance", image: c.image || "", subfolder: c.subfolder || "", type: "input",
     size_bytes: c.size_bytes ?? null, sha256: c.sha256 || null,
     original_name: c.original_name || c.image || "", bypassed: !!c.bypassed,
-    voice: c.voice || null }));          // voice reference id: "gets its voice timbre from"
+    voice: c.voice || null,              // voice reference id: "gets its voice timbre from"
+    retention: RET_MARKERS.includes(c.retention) ? c.retention : "" }));   // 0.29.0: its retention_analysis marker
   // voice references: audio cards in Cast & Scenes, <Audio N> after the song's vocals
   // 0.8.6: the song's "Voice reference" route (MelBandRoFormer) is gone: voice cards replace it
   if (p.audio && p.audio.voice_ref) { p.audio.voice_ref = false; p.voice_ref_dropped = true; }
@@ -175,6 +179,7 @@ function normalize(p) {
     voice_desc: v.voice_desc || "" }));     // 0.28.5: added to each linked picture's description while it's on
   // 0.17.1: video references: <Video N> cards in Cast & Scenes, their soundtrack optional
   p.videos = (p.videos || []).map((v) => ({ id: v.id || uid("w"), label: v.label || "", desc: v.desc || "",
+    retention: RET_MARKERS.includes(v.retention) ? v.retention : "",     // 0.29.0
     role: REFMOD_ROLES.includes(v.role) ? v.role : "motion", file: v.file || "", subfolder: v.subfolder || "", type: "input",
     original_name: v.original_name || v.file || "", sha256: v.sha256 || null, size_bytes: v.size_bytes ?? null,
     start: Math.max(0, Number(v.start) || 0), length: Math.max(0, Number(v.length) || 0),
@@ -215,7 +220,13 @@ function normalize(p) {
     // 0.24.0: 180° (shot / reverse shot): a Context Shot whose frame comes from 2 Shots back, the
     // last Shot on its side of the line
     alt: !!s.alt && s.join === "context" && !s.cutaway,
+    // 0.30.0: Loop: a cut that opens and ends on the same frames (Long Shot 1.12.0), from the take
+    // it had when Loop was chosen (loop_src), or from a first render of its own
+    loop: !!s.loop && (s.join === "cut" || s.join === "bridge") && s.kind !== "clip",
+    loop_src: s.loop && typeof s.loop_src === "string" ? s.loop_src : "",
+    loop_to: s.loop && typeof s.loop_to === "string" ? s.loop_to : "",    // 0.30.1: the Shot it loops back to ("" itself)
     context_pick: typeof s.context_pick === "string" && s.context_pick ? s.context_pick : null,
+    context_made: typeof s.context_made === "string" ? s.context_made : null,   // 0.28.10: which chip its frame was taken as
     colour_reset: !!s.colour_reset,           // 0.27.0: a Continuous Shot whose colour and light may change
     tail_refresh: !!s.tail_refresh,           // 0.27.1: this Continuous Shot's handoff is redrawn before it's pinned
     colour_lock: !!s.colour_lock,             // 0.27.8: its handoff is colour-matched to the start of the chain   // 0.26.0: frame from a chosen Shot
@@ -275,6 +286,10 @@ function normalize(p) {
   s.refine.turbo = Object.assign({}, DEFAULT_SETTINGS.refine.turbo, s.refine.turbo || {});
   s.face = Object.assign({}, DEFAULT_SETTINGS.face, s.face || {});
   s.face.turbo = Object.assign({}, DEFAULT_SETTINGS.face.turbo, s.face.turbo || {});
+  // 0.32.0: the face size limit is kept for a video height, and scales with the render's height.
+  // A project from before keeps its limit as it was, at its size now.
+  // (ComfyUI's size table not read yet: left at 0, the limit in the render's own pixels as before)
+  if (!(Number(s.face.ref_h) > 0)) { const sz = sizeOf(s); s.face.ref_h = sz ? sz[1] : 0; }
   s.face.on = true;     // 0.17.16: always on; it only runs when you click Refine this Shot
   // 0.18.0: Face swap (ref2va): a take or a video file, each face given a Cast picture's identity
   s.face_swap = Object.assign({ model: null, steps: 12, denoise: 0.6, shift_video: 4, color: 0.4, mask: 1.15, seed: 0, work: 640 },
@@ -299,6 +314,12 @@ function normalize(p) {
 }
 
 const active = () => P().shots.filter((s) => !s.bypassed);
+// 0.29.0: retention markers a picture or video card can carry (the official r2v guide's visible markers)
+const RET_MARKERS = ["fully_preserved", "partially_preserved", "attribute_transfer", "weak_reference"];
+function retPick(kind, x) {
+  return `<select class="ret-pick" data-retcard="${kind}" aria-label="Retention" title="Retention: a line in retention_analysis for every Shot whose text names ${esc(x.label || "this card")} (or every Shot, when the Style line names it). fully_preserved: kept exactly · partially_preserved: recognisably the same · attribute_transfer: only its look carries over · weak_reference: loose guidance. None: no line (or write your own in Style & Sound).">
+    <option value=""${x.retention ? "" : " selected"}>Retention: none</option>${RET_MARKERS.map((m) => `<option value="${m}"${x.retention === m ? " selected" : ""}>${m}</option>`).join("")}</select>`;
+}
 const liveCast = () => P().cast.filter((c) => !c.bypassed);
 /** Voice references that are on (and have a file): <Audio N> in card order, after
  *  the song's vocals when Audio → Voice reference is on. Long Shot takes 3 in all. */
@@ -333,7 +354,8 @@ function videoSpan(v) {
 const songRefOn = () => !!(P() && P().audio && P().audio.song_ref && P().audio.file);
 const songSlot = () => (songRefOn() || P().audio.voice_ref ? 1 : 0);
 const audioRefCount = () => liveVoices().length + songSlot();
-const numOf = (id) => active().findIndex((s) => s.id === id) + 1;
+// 0.33.0: a Shot keeps its number while Shots before it are bypassed; numbers move only when a Shot is removed
+const numOf = (id) => P().shots.findIndex((s) => s.id === id) + 1;
 const titleOf = (s) => (s ? "Shot " + numOf(s.id) : "—");
 const reviewShot = () => {
   const f = S.focus && active().find((s) => s.id === S.focus && s.status === "review");
@@ -422,6 +444,25 @@ function ctxPickHTML(s) {
     ${before.slice().reverse().map((y) => `<option value="${esc(y.id)}"${s.context_pick === y.id ? " selected" : ""}>${esc(titleOf(y))}${short(y) ? " · " + esc(short(y)) : ""}</option>`).join("")}
   </select></label>${lost ? '<span class="flag cut" title="The Shot it was set to take its frame from was removed or moved after it, so it uses Auto.">frame Shot gone</span>' : ""}`;
 }
+/** 0.30.1: the Shot a Loop loops back to (null: itself, or that Shot is gone or after it). */
+function loopTarget(s) {
+  if (!s || !s.loop || !s.loop_to) return null;
+  const act = active(), i = act.indexOf(s), k = act.findIndex((y) => y.id === s.loop_to);
+  return k >= 0 && k < i && act[k].kind !== "clip" ? act[k] : null;
+}
+/** 0.30.1: the "Loops to" picker on a Loop Shot: itself, or any generated Shot before it. */
+function loopPickHTML(s) {
+  const act = active(), i = act.indexOf(s);
+  const before = i > 0 ? act.slice(0, i).filter((y) => y.kind !== "clip" && !isEmptyShot(y)) : [];
+  const lost = s.loop_to && !loopTarget(s);
+  const short = (y) => { const t = String(y.text || "").replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim(); return t.length > 34 ? t.slice(0, 34) + "…" : t; };
+  const t = loopTarget(s);
+  const waiting = t && !isRendered(t) ? '<span class="flag cut" title="The Shot it loops to has no take yet. Render it first; until then this Shot can\'t be pinned into it.">not rendered</span>' : "";
+  return `<label class="lbl-row" title="Itself: the Shot opens and ends on the same frames. Another Shot: it continues from the Shot before it and ends on that Shot's opening frames, so the film plays round (1 > 2 > 1).">Loops to <select data-shot-loopto aria-label="Loops to">
+    <option value=""${!s.loop_to || lost ? " selected" : ""}>Itself</option>
+    ${before.slice().reverse().map((y) => `<option value="${esc(y.id)}"${s.loop_to === y.id ? " selected" : ""}>${esc(titleOf(y))}${short(y) ? " · " + esc(short(y)) : ""}</option>`).join("")}
+  </select></label>${lost ? '<span class="flag cut" title="The Shot it was set to loop to was removed or moved after it, so it loops on itself.">loop Shot gone</span>' : waiting}`;
+}
 /** The Shot after a cutaway (or a run of them): it picks up from the Shot before the cutaway. */
 const afterCutaway = (s) => { const act = active(), i = act.indexOf(s); return i > 0 && !s.cutaway && !!act[i - 1].cutaway; };
 function chipNear(s) {
@@ -451,12 +492,17 @@ function chipOptions(s) {
     // 0.24.0: 180° when there's a Shot 2 back (past cutaways)
     const act = active(), two = !s.cutaway ? mainPrev(act, act.indexOf(prev)) : null;
     const ctx = two ? ["context", "alt"] : ["context"];
-    return sd.next ? ["bridge", "from", "lead", ...ctx, "cutaway", "cut"] : sd.lead ? ["bridge", "bridgeIn", "lead", ...ctx, "cutaway", "cut"] : ["bridge", ...ctx, "cutaway", "cut"];
+    const L = loopOK() ? ["loop"] : [];        // 0.30.0
+    return sd.next ? ["bridge", "from", "lead", ...ctx, "cutaway", "cut", ...L] : sd.lead ? ["bridge", "bridgeIn", "lead", ...ctx, "cutaway", "cut", ...L] : ["bridge", ...ctx, "cutaway", "cut", ...L];
   }
-  if (next) return sd.lead ? ["lead", "cut"] : ["bridge", "cut"];
-  return ["cut"];
+  const L = loopOK() ? ["loop"] : [];
+  if (next) return sd.lead ? ["lead", "cut", ...L] : ["bridge", "cut", ...L];
+  return ["cut", ...L];
 }
+/** 0.30.0: Loop needs H3 Long Shot 1.12.0. */
+const loopOK = () => lsAtLeast(1, 12, 0);
 function chipJoin(s) {
+  if (s.loop && chipOptions(s).includes("loop")) return "loop";     // 0.30.0
   let j = s.join || "bridge";
   if (j === "bridge" && s.free_end) j = "from";
   if (j === "context" && s.cutaway) j = "cutaway";
@@ -470,6 +516,7 @@ function chipJoin(s) {
   return opts.includes(j) ? j : j === "from" ? "bridge" : j === "alt" && opts.includes("context") ? "context" : "cut";
 }
 function chipName(s, j = chipJoin(s)) {
+  if (j === "loop") return "Loop";
   if (j === "from") return "Continuous";
   if (j === "lead") return "Lead in";
   if (j === "cutaway") return "Cutaway";
@@ -511,6 +558,10 @@ function runStartAt(act, i) {
 /** 0.17.26: frames hidden at the start of a Shot that continues across a cutaway: the ones it
  *  shares with the Shot before the cutaway (they'd repeat its end after the B-roll). Film only. */
 function autoIn(s) {
+  // 0.30.0: a Loop first on the film: its opening repeats at its end, so it's hidden (later Shots
+  // hide it anyway, as every Shot after a cut does)
+  if (s && isRendered(s) && active().indexOf(s) === 0 && ((s.loop && !loopTarget(s)) ||
+      active().some((x) => x !== s && x.loop && loopTarget(x) === s && isRendered(x)))) return Number(P().settings.overlap) || 22;
   if (!s || s.kind === "clip" || isCut(s) || !afterCutaway(s) || !isRendered(s)) return 0;
   return Number(P().settings.overlap) || 22;
 }
@@ -767,6 +818,15 @@ function songGaps(project, drop) {
 
 function chipPlan(s) {
   const j = chipJoin(s);
+  if (j === "loop" && loopTarget(s) && s.join === "bridge") {
+    // 0.30.1: continues from the Shot before (when it's rendered); its end goes to the Shot it loops to
+    const prev = chipSides(s).prev;
+    if (!prev) return { alone: true, name: "Loop" };
+    const act = active(), nx = mainNext(act, act.indexOf(s));
+    const joins = { [s.id]: "bridge" };
+    if (nx && isRendered(nx)) joins[nx.id] = "cut";
+    return { alone: false, joins, prev, next: null, name: "Loop" };
+  }
   if (j !== "bridge" && j !== "from" && j !== "lead" && j !== "bridgeIn") return { alone: true, name: chipName(s, j) };
   const sd = chipSides(s);
   // Lead in: nothing from the Shot before (a fresh start), its end pinned into the Shot after
@@ -913,6 +973,7 @@ async function api(path, opts = {}) {
 let saveTimer = null;
 function scheduleSave() {
   hNote();
+  if (savingNow) S.dirtyAfterSave = true;
   clearTimeout(saveTimer);
   if (!S.conflict) S.saveState = "Unsaved changes";
   renderSaveState();
@@ -1089,16 +1150,37 @@ document.addEventListener("keydown", (e) => {
   hStep(!(k === "y" || e.shiftKey));
 }, true);
 
+// 0.29.3: one save at a time (two overlapping saves made this tab conflict with itself, which
+// stopped every later save), and the stamps this tab wrote, so its own save is never a conflict
+let savingNow = null;
+const ownStamps = new Set();
 async function saveNow(force = false) {
   clearTimeout(saveTimer);
-  if (!P() || !P().slug || (S.conflict && !force)) return;
+  if (savingNow) { await savingNow; if (!force && !S.dirtyAfterSave) return S.saveOk; }
+  savingNow = saveOnce(force).finally(() => { savingNow = null; });
+  return savingNow;
+}
+async function saveOnce(force) {
+  S.dirtyAfterSave = false;
+  if (!P() || !P().slug || (S.conflict && !force)) { S.saveOk = !S.conflict; return S.saveOk; }
+  const proj = P();
   S.saveState = "Saving…";
   renderSaveState();
+  S.saveOk = false;
   try {
-    const q = "?base=" + encodeURIComponent(P().saved_at || "") + (force ? "&force=1" : "");
-    const res = await api("/longshot/projects/" + P().slug + q, { method: "PUT", body: P() });
-    P().saved_at = res.saved_at;
+    let res;
+    try {
+      res = await api("/longshot/projects/" + proj.slug + "?base=" + encodeURIComponent(proj.saved_at || "") + (force ? "&force=1" : ""), { method: "PUT", body: proj });
+    } catch (e) {
+      const cur = e.status === 409 && e.data && e.data.current && e.data.current.saved_at;
+      if (!cur || !ownStamps.has(cur)) throw e;
+      // the file holds a save this tab made: not someone else's change, so save on top of it
+      res = await api("/longshot/projects/" + proj.slug + "?base=" + encodeURIComponent(cur), { method: "PUT", body: proj });
+    }
+    proj.saved_at = res.saved_at;
+    ownStamps.add(res.saved_at);
     S.conflict = null;
+    S.saveOk = true;
     S.saveState = "Saved · " + clock(res.saved_at);
   } catch (e) {
     if (e.status === 409) {
@@ -1111,6 +1193,7 @@ async function saveNow(force = false) {
   }
   renderSaveState();
   $("conflict").hidden = !S.conflict;
+  return S.saveOk;
 }
 
 async function refreshProjects() {
@@ -2119,6 +2202,7 @@ function jobTitle(spec, pass, of, ids) {
 function enqueue(specs, takes = 1, checked = false) {
   specs = (Array.isArray(specs) ? specs : [specs]).filter(Boolean);
   if (!specs.length) return;
+  if (!checked && voiceCheck(specs, takes)) return;  // 0.31.6: "no dialogue" with a voice reference on
   if (!checked && refCheck(specs, takes)) return;    // 0.17.46: asks first; enqueues after
   const idsOf = (sp) => sp.type === "all" ? sp.ids.slice() : sp.target ? [sp.target] : [];
   let group = null;
@@ -2127,6 +2211,10 @@ function enqueue(specs, takes = 1, checked = false) {
     Q.groups[group] = { slug: P().slug, ids: [...new Set(specs.flatMap(idsOf))], of: takes, first: {}, seams: null };
   }
   const was = waitingJobs().length + (S.busy || S.chunking ? 1 : 0);
+  // 0.30.2: a render keeps the references switched on when it was queued, so the cards can be
+  // changed for the next scene while it waits (a group's pinned references still come first)
+  const snap = queuedRefs();
+  for (const sp of specs) if (["shot", "all", "through"].includes(sp.type) && sp.kind !== "dry" && !sp.refs) sp.refs = snap;
   for (let k = 1; k <= takes; k++) {
     for (const spec of specs) {
       const ids = idsOf(spec);
@@ -2142,6 +2230,12 @@ function enqueue(specs, takes = 1, checked = false) {
     toast(`${n === 1 ? "Added" : `Added ${n} jobs`} to the queue${Q.paused ? " (paused)" : ` · ${was} ahead`}.`);
   }
   queueNext();
+}
+
+/** 0.30.2: the reference cards as they are now (on, off and their order), for a queued render. */
+function queuedRefs() {
+  const r = refSnapshot(P());
+  return { cast: r.cast, videos: r.videos, voices: r.voices, refmods: r.refmods, layout: r.layout };
 }
 
 // 0.17.46: before a render, the <tags> in the prompts of the Shots it renders are matched
@@ -2185,6 +2279,104 @@ function refProblems(ids, forced = new Set()) {
   return [...found.values()];
 }
 /** Ask about them; true while the question is open (the render is queued after it). */
+// 0.31.6: a Shot (or Style & Sound) that says there's no dialogue, rendered with a voice
+// reference switched on: the voice often makes H3 speak gibberish. Asked once per render.
+const NO_DIALOGUE = /\b(?:no|without|zero)\s+(?:spoken\s+)?(?:dialog(?:ue)?s?|speech|talking|speaking|lines|voices?|words|vocals)\b|\b(?:no\s*one|nobody|no-one)\s+(?:speaks|talks|says)\b|\b(?:does\s*n[o'’]?t|doesn['’]?t|do\s*n[o'’]?t|don['’]?t|never|not)\s+(?:speak|talk)(?:s|ing)?\b|\bwordless(?:ly)?\b|\bdialog(?:ue)?[-\s]free\b/i;
+function saysNoDialogue(text) {
+  const m = NO_DIALOGUE.exec(String(text || "").replace(/<[^>]*>/g, " "));
+  return m ? m[0] : null;
+}
+function styleNoDialogue() {
+  const st = P().style || {};
+  for (const k of ["style_line", "soundscape", "music", "summary"]) { const m = saysNoDialogue(st[k]); if (m) return m; }
+  return null;
+}
+// 0.31.6: and the other way round: spoken lines (<d>…</d>, or a speaking verb with words in quotes)
+// with every voice card off, in a project that has voice cards: the voice won't be the character's.
+const SPOKEN = /<d>\s*[^<]{1,200}?<\/d>|\b(?:says?|said|whispers?|whispered|shouts?|shouted|yells?|yelled|asks?|asked|replies|replied|answers?|answered|tells?|told|mutters?|muttered|screams?|screamed|calls?\s+out|exclaims?|exclaimed|sings?|sang|speaks?|spoke)\b[^.!?\n]{0,40}?["“][^"”]{2,}["”]/i;
+function saysDialogue(text) {
+  const t = String(text || "");
+  if (saysNoDialogue(t)) return null;
+  const m = SPOKEN.exec(t);
+  return m ? m[0].replace(/\s+/g, " ").slice(0, 60) : null;
+}
+/** Voice cards the project has at all (on or off). */
+const hasVoiceCards = () => (P().voices || []).some((v) => v.file);
+
+/** 0.31.6: the voice cards a Shot renders with (its group's pinned set, else Cast & Scenes). */
+function voicesFor(id) {
+  return withRefs(pinnedSetFor(id), () => liveVoices().map((v) => v.label || audioLabelOf(v)));
+}
+function noDialogueFlag(s) {
+  if (!s || s.kind === "clip" || s.bypassed) return "";
+  const d = saysDialogue(s.text);
+  if (d && hasVoiceCards() && !voicesFor(s.id).length) {
+    return `<span class="flag cut" title="${esc(`The prompt has spoken lines (${d}), but every voice reference is off, so the voice will be H3's own idea of the character, not theirs. Switch the character's voice card on in Cast & Scenes.`)}">⚠ voice off</span>`;
+  }
+  const m = saysNoDialogue(s.text) || (d ? null : styleNoDialogue());
+  if (!m) return "";
+  const v = voicesFor(s.id);
+  if (!v.length) return "";
+  return `<span class="flag cut" title="${esc(`The prompt says "${m}", but ${v.length} voice reference${v.length > 1 ? "s are" : " is"} on (${v.join(", ")}). A voice reference often makes H3 speak gibberish in a Shot with no dialogue. Bypass the voice card(s), or pick "Render without voices" when you render.`)}">⚠ voice on</span>`;
+}
+function voiceCheck(specs, takes) {
+  if (specs.some((sp) => sp.voiceOk)) return false;
+  const idsOf = (sp) => {
+    if (!["shot", "all", "through"].includes(sp.type) || sp.kind === "dry") return [];
+    if (sp.type === "all") return sp.ids.slice();
+    if (sp.type === "through") { const act = active(); return act.slice(0, act.findIndex((x) => x.id === sp.target) + 1).filter((x) => x.status === "queued").map((x) => x.id); }
+    return [sp.target];
+  };
+  const ids = [...new Set(specs.flatMap(idsOf))];
+  if (!ids.length || !P()) return false;
+  const style = styleNoDialogue();
+  const quiet = [], talk = [];          // no dialogue with a voice on · spoken lines with every voice off
+  for (const id of ids) {
+    const sh = shotById(id);
+    if (!sh || sh.kind === "clip") continue;
+    const d = saysDialogue(sh.text);
+    const v = voicesFor(id);
+    if (d) { if (!v.length && hasVoiceCards()) talk.push({ sh, d }); continue; }
+    const m = saysNoDialogue(sh.text) || style;
+    if (m && v.length) quiet.push({ sh, m, v });
+  }
+  if (!quiet.length && !talk.length) return false;
+  const parts = [];
+  if (quiet.length) {
+    const names = quiet.map((h) => titleOf(h.sh)).join(", ");
+    const voices = [...new Set(quiet.flatMap((h) => h.v))].join(", ");
+    const what = quiet.length === 1 ? `"${quiet[0].m}"` : "there's no dialogue";
+    parts.push(`${names} ${quiet.length > 1 ? "say" : "says"} ${what}${style && quiet.every((h) => h.m === style) ? " (in Style & Sound)" : ""}, ` +
+      `but ${voices} ${voices.includes(",") ? "are" : "is"} switched on. A voice reference often makes H3 speak gibberish in a Shot with no dialogue.`);
+  }
+  if (talk.length) {
+    parts.push(`${talk.map((h) => `${titleOf(h.sh)} (${h.d})`).join(", ")} ${talk.length > 1 ? "have" : "has"} spoken lines, ` +
+      "but every voice reference is off, so the voice will be H3's own idea of the character. Switch the voice card on in Cast & Scenes first if it should be theirs.");
+  }
+  // "Render without voices" only for renders of no-dialogue Shots alone (a render that also has
+  // spoken lines would lose its voices too)
+  const quietIds = new Set(quiet.map((h) => h.sh.id));
+  const fixable = specs.filter((sp) => { const xs = idsOf(sp); return xs.some((x) => quietIds.has(x)) && !xs.some((x) => saysDialogue((shotById(x) || {}).text)); });
+  const pinned = quiet.some((h) => pinnedSetFor(h.sh.id));
+  if (fixable.length) parts.push("Render without voices: " + (fixable.length === specs.length ? "this render leaves" : "the render of the no-dialogue Shot leaves") +
+    " the voice references out (Cast & Scenes isn't changed)." + (pinned ? " A group with pinned references (📌) keeps its own set." : ""));
+  const title = quiet.length && talk.length ? "Check the voice references" : quiet.length ? "No dialogue, but a voice reference is on" : "Spoken lines, but every voice reference is off";
+  confirmBox({ title, body: parts.join("\n\n"),
+    yes: fixable.length ? "Render without voices" : "Render anyway",
+    alt: fixable.length ? "Render as it is" : null, no: "Cancel" }).then((ans) => {
+    if (!ans) return;
+    const go = specs.map((sp) => Object.assign({}, sp, { voiceOk: true }));
+    if (ans === true && fixable.length) {
+      const snap = queuedRefs();
+      snap.voices = [];
+      snap.layout = Object.assign({}, snap.layout, { voices: (snap.layout.voices || []).map((e) => Object.assign({}, e, { on: false })) });
+      go.forEach((sp, i) => { if (fixable.includes(specs[i])) sp.refs = snap; });
+    }
+    enqueue(go, takes);
+  });
+  return true;
+}
+
 function refCheck(specs, takes) {
   const ids = [], forced = new Set();
   for (const sp of specs) {
@@ -2368,7 +2560,7 @@ function jobOpts(job) {
         refChosen(x.s) ? { refine: x.s.refined.key } : faceRefined(x.s) ? { face_clip: faceKey(x.s), frames: Number(x.s.window) || 0 } : {}, exportCut(x.s))),
       label: `Exporting ${items.length} approved clip${items.length === 1 ? "" : "s"} · ${P().settings.export_relay ? "upscaled with RelayVSR" : P().settings.export_upscale ? `upscaled ${v.scale || 2}× ${v.quality || "ULTRA"}` : "refined"}`,
       note: "Each approved take decoded on its own, whole, and upscaled a frame at a time",
-      extra: { items: items.map((x) => ({ name: x.name, key: x.key, sig: itemSig(x), asig: itemAsig(x) })), skipped, kept: job.exportKept || 0, sig: upSig(), variant: expVariant() },
+      extra: { items: items.map((x) => ({ name: x.name, key: x.key, shot: x.s.id, sig: itemSig(x), asig: itemAsig(x) })), skipped, kept: job.exportKept || 0, sig: upSig(), variant: expVariant() },
       onDone: () => {} };
   }
   return null;
@@ -2869,6 +3061,7 @@ async function queueNext() {
       const o = jobOpts(job);
       if (!o) { outcome = ["skipped", job.skipWhy || "Its Shots were removed or bypassed."]; return; }
       o.jobId = job.id;
+      if (job.spec.refs) o.queuedRefs = job.spec.refs;      // 0.30.2: the references it was queued with
       S.error = null;
       if (job.spec.type === "final" || job.spec.type === "preview") await wholeQueue(o);
       else await runNow(o);
@@ -2904,7 +3097,8 @@ function pickFields(o, keys) {
 
 async function queueJob({ upto, dry, kind, label, note, onDone, final = false, finalUp = true, standalone = false, batch = null,
   omit = null, trimLeft = false, takeClips = null, chunk = null, exportClips = null, extra = null, jobId = null,
-  joins = null, takeAudio = null, faceTry = null, refineTry = null, stems = null, faceSwap = null, image = null, imageUp = null }) {
+  joins = null, takeAudio = null, faceTry = null, refineTry = null, stems = null, faceSwap = null, image = null, imageUp = null,
+  queuedRefs = null }) {
   if (S.busy) return;
   if (Object.keys(S.uploading).length) { toast("Wait for the image upload to finish."); return; }
   S.error = null;
@@ -2946,8 +3140,8 @@ async function queueJob({ upto, dry, kind, label, note, onDone, final = false, f
   }
   let project = sendable(P(), claimed);          // seeds are settled on the whole timeline first
   // 0.23.0: a group with pinned references renders with them (Cast & Scenes as shown isn't touched)
-  const pinned = pinnedSetFor(target);
-  if (pinned) { const lay = layoutRefs(pinned, project); for (const [kind] of REF_KINDS) project[kind] = lay[kind]; }
+  const pinned = pinnedSetFor(target) || queuedRefs || null;     // 0.30.2: else the cards as they were when queued
+  if (pinned) { const lay = layoutRefs(pinned, project, true); for (const [kind] of REF_KINDS) project[kind] = lay[kind]; }
   // 0.9.2: the film's own joins, for where each Shot sits on the film (a render may override them)
   project.shots.forEach((x) => { x.film_join = x.join || "bridge"; });
   // 0.17.26: on the film, the Shot after a cutaway starts right after the cutaway (a cut)
@@ -3340,6 +3534,7 @@ function adoptRows(rows, sent, standalone = false) {
       const act = active(), pv = act.indexOf(sh) > 0 ? ctxSource(act, act.indexOf(sh)) : null;   // 0.22.1: past cutaways; 0.24.0: 180°
       sh.context_from = sh.join === "context" && pv && (sh.context_frame || P().settings.context_frame || "soft") !== "off" ? (pv.kind === "clip" ? `clip:${pv.id}` : pv.take || null) : null;
       sh.context_at = sh.context_from ? Number(((sent || {})[sh.id] || {}).back) || 0 : null;   // 0.17.11: which frame of it
+      sh.context_made = sh.context_from ? `${sh.alt ? "alt" : "ctx"}|${sh.context_pick || ""}` : null;   // 0.28.10: as which chip
     }
     const was = (sent || {})[sh.id] || { text: sh.text, seconds: Number(sh.seconds) };
     if (r.status !== "locked" && typeof was.text === "string") P().take_texts[takeStem(r.take)] = was.text;   // 0.27.13
@@ -3394,7 +3589,9 @@ function onRendered(targetId, standalone = false, opts = {}) {
       video_plan: video ? rows : prev.video_plan || null, video_chain: video ? built.chain : prev.video_chain || null };
     if (video) P().preview_dirty = false;
     S.dry = null;
-    if (targetId && !elsewhere(built.chain)) S.open = targetId;
+    // 0.31.4: not while you're typing in another Shot's box: that card stays open (and the caret in it)
+    const typingIn = typingShot();
+    if (targetId && !elsewhere(built.chain) && !(typingIn && typingIn !== targetId)) S.open = targetId;
     const focus = targetId || opts.focus;
     if (focus) S.focus = focus;
     loadVideo(undefined, focus);
@@ -3455,7 +3652,13 @@ async function primary() {
   enqueue({ type: "shot", target: nx.id, kind: "render", mode: "chip" }, takes);
 }
 
+/** 0.28.18: with nothing under review, the review panel's Reroll is for the Shot in focus when it's approved. */
+const rerollTarget = () => reviewShot() || (() => {
+  const f = shotById(S.focus || S.open || "");
+  return f && !f.bypassed && f.kind !== "clip" && f.status === "approved" && f.take ? f : null;
+})();
 async function reroll() {
+  if (!reviewShot()) { const f = rerollTarget(); if (f) rerollShot(f); return; }
   const rv = reviewShot();
   if (!rv || inRenderGuard(rv)) return;
   const takes = await askMulti(titleOf(rv));
@@ -3835,8 +4038,21 @@ function refSnapshot(p = P()) {
   // 0.23.0: and every card's place (on or off), by id and file, so Restore all puts them back in order
   const layout = {};
   for (const [kind] of REF_KINDS) layout[kind] = (p[kind] || []).map((x) => ({ id: x.id, key: refKey(kind, x), on: !x.bypassed }));
-  return { cast: live(p.cast), videos: live(p.videos), voices: live(p.voices), refmods: live(p.refmods), style: JSON.parse(JSON.stringify(p.style || {})), layout };
+  // 0.28.17: and the render settings, so Restore all puts the whole setup back
+  const settings = {};
+  for (const k of RESTORE_SETTINGS) if (p.settings && p.settings[k] !== undefined) settings[k] = JSON.parse(JSON.stringify(p.settings[k]));
+  return { cast: live(p.cast), videos: live(p.videos), voices: live(p.voices), refmods: live(p.refmods), style: JSON.parse(JSON.stringify(p.style || {})), layout, settings };
 }
+/** 0.28.17: the settings a take is made with that Restore all puts back (not the size or overlap:
+ *  a take keeps its own size, and the others couldn't be joined to it). */
+const RESTORE_SETTINGS = ["model", "clip", "video_vae", "audio_vae", "steps", "sampler", "scheduler", "shift_video", "shift_audio",
+  "sage_attention", "ref_resize_px", "ref_image_size", "turbo", "loras", "context_frame", "context_soft_size", "context_soft_blur",
+  "context_retention", "handoff_colour", "handoff_refresh", "handoff_steps"];
+const SETTING_NAMES = { model: "Model", clip: "Text encoder", video_vae: "Video VAE", audio_vae: "Audio VAE", steps: "Steps",
+  sampler: "Sampler", scheduler: "Scheduler", shift_video: "Video shift", shift_audio: "Audio shift", sage_attention: "Sage attention",
+  ref_resize_px: "Reference resize", ref_image_size: "Reference image size", turbo: "Turbo LoRA", loras: "LoRAs",
+  context_frame: "Context frame", context_soft_size: "Small + soft size", context_soft_blur: "Small + soft blur",
+  context_retention: "Context retention", handoff_colour: "Colour lock strength", handoff_refresh: "Tail refresh", handoff_steps: "Refresh steps" };
 /** 0.23.0: a Shot's group's pinned references (the set recorded by 📌), or null. */
 function pinnedSetFor(id) {
   const s = id && shotById(id), g = s && s.group ? groupById(s.group) : null;
@@ -3848,7 +4064,7 @@ function withRefs(set, fn) {
   if (!set) return fn();
   const keep = {};
   for (const [kind] of REF_KINDS) keep[kind] = p[kind];
-  const lay = layoutRefs(set, p);
+  const lay = layoutRefs(set, p, true);
   for (const [kind] of REF_KINDS) p[kind] = lay[kind];
   try { return fn(); } finally { for (const [kind] of REF_KINDS) p[kind] = keep[kind]; }
 }
@@ -3874,7 +4090,7 @@ async function groupRefsDialog(g) {
       `<p class="muted small" style="margin-top:8px"><b>Show them in Cast &amp; Scenes</b> switches the cards to this set (deleted ones come back). <b>Pin what's on now</b> replaces the set with what's switched on in Cast &amp; Scenes.</p>` +
       `<p style="margin-top:8px"><button class="ghost sm" data-action="group-unpin" data-group="${esc(g.id)}">✕ Unpin: use Cast &amp; Scenes as it is</button></p>` });
   if (ans === true) {
-    const lay = layoutRefs(pin, p);
+    const lay = layoutRefs(pin, p, true);
     for (const [kind] of REF_KINDS) p[kind] = lay[kind];
     normalize(p);
     refChangedQuietly("Cast & Scenes");
@@ -3897,8 +4113,11 @@ function refKey(kind, x) {
 /** 0.23.0: a recorded set laid out on the cards as they are now. Each recorded card is found by id,
  *  else by its file (a card deleted and added again), else brought back from the record; the cards
  *  keep the recorded order and on/off; cards not in the record stay, switched off, at the end. */
-function layoutRefs(set, cur) {
-  const out = {};
+/** 0.28.16: live = the cards as they are now (descriptions edited since pinning count), only
+ *  switched on / off and ordered by the set; a deleted card comes back as recorded. Without it
+ *  (Restore all) every card is put back exactly as recorded. */
+function layoutRefs(set, cur, live = false) {
+  const out = {}, useLive = !!live;
   for (const [kind] of REF_KINDS) {
     const now = (cur[kind] || []).slice(), used = new Set();
     const pick = (id, key) => {
@@ -3913,14 +4132,14 @@ function layoutRefs(set, cur) {
       : (set[kind] || []).map((x) => ({ id: x.id, key: refKey(kind, x), on: true }));
     for (const e of order) {
       const rec = recorded.get(e.id);
-      const live = pick(e.id, e.key || (rec ? refKey(kind, rec) : ""));
+      const liveCard = pick(e.id, e.key || (rec ? refKey(kind, rec) : ""));
       if (e.on) {
         // its card as recorded (edits since are undone, as before), on the live card's id if it was re-added
-        const card = JSON.parse(JSON.stringify(rec || live || null));
+        const card = JSON.parse(JSON.stringify((useLive && liveCard) || rec || liveCard || null));
         if (!card) continue;
-        if (live) card.id = live.id;
+        if (liveCard) card.id = liveCard.id;
         list.push(Object.assign(card, { bypassed: false }));
-      } else if (live) list.push(Object.assign({}, live, { bypassed: true }));
+      } else if (liveCard) list.push(Object.assign({}, liveCard, { bypassed: true }));
     }
     for (const x of now) if (!used.has(x)) list.push(Object.assign({}, x, { bypassed: true }));
     out[kind] = list;
@@ -3971,7 +4190,8 @@ async function restoreRefs(s, pinGroup = null) {
   if (!s || setupGuard()) return;
   let set = refSetFor(s);
   // 0.23.0: a group with pinned references: those, with the take's Style & Sound text
-  if (pinGroup && pinGroup.refs && pinGroup.refs.set) set = Object.assign({}, pinGroup.refs.set, set && set.style ? { style: set.style } : { style: null });
+  if (pinGroup && pinGroup.refs && pinGroup.refs.set) set = Object.assign({}, pinGroup.refs.set, set && set.style ? { style: set.style } : { style: null },
+    { settings: set && set.settings ? set.settings : null });     // 0.28.17: the take's settings, not the pin's
   if (!set) { toast(`${titleOf(s)}'s take was made before 0.8.13, so what it was made with wasn't recorded.`); return; }
   const p = P(), changes = [];
   // 0.23.0: by id, else by file, in the recorded order (deleted cards come back)
@@ -4001,6 +4221,21 @@ async function restoreRefs(s, pinGroup = null) {
       if (JSON.stringify(p.style[k] ?? null) !== JSON.stringify(style[k] ?? null)) changes.push(`${name} · changed back`);
     }
   }
+  // 0.28.17: the render settings (takes from 0.28.17 on), the Shot's prompt and its seed
+  let settings = null;
+  if (set.settings && typeof set.settings === "object") {
+    settings = {};
+    for (const [k, v] of Object.entries(set.settings)) {
+      if (!RESTORE_SETTINGS.includes(k)) continue;
+      if (JSON.stringify(p.settings[k] ?? null) !== JSON.stringify(v ?? null)) { settings[k] = JSON.parse(JSON.stringify(v)); changes.push(`${SETTING_NAMES[k] || k} · changed back`); }
+    }
+  }
+  const tx = s.take ? p.take_texts[takeStem(s.take)] : undefined;
+  const textBack = typeof tx === "string" && tx !== s.text ? tx : null;
+  if (textBack !== null) changes.push(`${esc(titleOf(s))}'s prompt · changed back`);
+  const tk = (S.takes[s.id] || []).find((t) => t.name === s.take);
+  const seedBack = tk && tk.seed !== null && tk.seed !== undefined && !isAuto(s) && Number(s.shot_seed) !== Number(tk.seed) ? Number(tk.seed) : null;
+  if (seedBack !== null) changes.push(`${esc(titleOf(s))}'s seed · back to ${seedBack}`);
   if (!changes.length) {
     toast(`Everything is already as it was for ${titleOf(s)}'s take${style ? "" : " (its Style & Sound text wasn't recorded)"}.`);
     return;
@@ -4010,6 +4245,7 @@ async function restoreRefs(s, pinGroup = null) {
   const body = `<p>Puts the project back the way it was when ${esc(titleOf(s))}'s take was made:</p><ul class="restore-refs-list">` +
     changes.map((c) => `<li>${c}</li>`).join("") + `</ul>` +
     (style ? "" : `<p class="muted small" style="margin-top:8px">This take was made before 0.16.0, so its Style &amp; Sound text wasn't recorded: that stays as it is.</p>`) +
+    (set.settings ? "" : `<p class="muted small" style="margin-top:8px">This take was made before 0.28.17, so its render settings weren't recorded: they stay as they are.</p>`) +
     `<p class="muted small" style="margin-top:10px">Bypassed cards stay in Cast &amp; Scenes, so you can turn them back on. Every Shot's prompt changes. ` +
     (nApproved ? `${nApproved} approved Shot${nApproved > 1 ? "s keep their takes" : " keeps its take"}. ` : "") +
     (redo.length ? `${redo.map(titleOf).join(", ")} will render again.` : "No Shot under review renders again.") + "</p>";
@@ -4017,8 +4253,15 @@ async function restoreRefs(s, pinGroup = null) {
   if (!ok) return;
   for (const [kind] of REF_KINDS) p[kind] = plan[kind];
   if (style) p.style = style;
+  if (settings) Object.assign(p.settings, settings);
+  if (textBack !== null) { s.text = textBack; if (s.rendered) s.rendered.text = textBack; }
+  if (seedBack !== null) { s.shot_seed = seedBack; if (s.rendered) s.rendered.seed = seedBack; }
   normalize(p);
+  // 0.28.17: the Shot restored keeps its take (everything is now as it was made)
+  const was = { status: s.status, was_approved: s.was_approved, edit_from: s.edit_from };
   applyRefChange(await askRefChange(), "Restore all");
+  if (s.take && was.status !== "queued") Object.assign(s, { status: was.status, edit_from: null });
+  else if (s.take && was.status === "queued" && (s.was_rendered || s.was_approved)) { s.status = "review"; s.edit_from = null; }
   commit();
   toast(`Restored ${titleOf(s)}'s references${style ? " and Style & Sound" : ""}.`);
 }
@@ -4507,6 +4750,7 @@ function takeSong(name) {
 function exportCut(s) {
   const L = LAYOUT.byId[s.id], w = takeWindow(s.id, s.take), out = {};
   const e0 = effEdit(s), e = Object.assign({}, e0, { in: e0.in > e0.auto ? e0.in : editOf(s).in });   // 0.17.26: not the film-only hide
+  if (s.loop && !loopTarget(s)) e.in = Math.max(e.in, Number(P().settings.overlap) || 22);    // 0.30.0: a Loop's clip loops exactly
   // 0.17.6: only a trim cuts the clip, and never the frames a Continuous Shot shares with
   // the Shot before (handy in an editor). A move cuts nothing: it places the song.
   if (L && w && (e.in || e.out)) {
@@ -4561,12 +4805,22 @@ function seedOfTake(s) {
   return m ? m[1] : effSeed(s) !== null ? String(effSeed(s)) : "auto";
 }
 
+/** An approved clip's file name. 0.33.0: numbered among all Shots, bypassed ones too. */
+function exportName(s) {
+  const width = Math.max(2, String(P().shots.length).length);
+  // 0.15.0: a Shot exported refined ends with FR
+  return `Shot ${String(numOf(s.id)).padStart(width, "0")} – seed ${seedOfTake(s)}${refChosen(s) ? " R" : faceRefined(s) ? " FR" : ""}`;
+}
 function approvedForExport() {
-  const act = active(), width = Math.max(2, String(act.length).length);
-  return act.filter((s) => s.kind !== "clip" && s.status === "approved" && s.take).map((s) => ({
-    s, key: takeStem(s.take), take: s.take,
-    // 0.15.0: a Shot exported refined ends with FR
-    name: `Shot ${String(numOf(s.id)).padStart(width, "0")} – seed ${seedOfTake(s)}${refChosen(s) ? " R" : faceRefined(s) ? " FR" : ""}`,
+  return active().filter((s) => s.kind !== "clip" && s.status === "approved" && s.take).map((s) => ({
+    s, key: takeStem(s.take), take: s.take, name: exportName(s),
+  }));
+}
+/** 0.33.0: bypassed Shots' exported clips stay in Approved_Clips (renamed only when their number moved). */
+function exportHold() {
+  return P().shots.filter((s) => s.bypassed && s.kind !== "clip" && s.take).map((s) => ({
+    shot: s.id, name: exportName(s), seed: seedOfTake(s),
+    keys: [takeStem(s.take), refClipKey(s), faceKey(s)].filter(Boolean),
   }));
 }
 
@@ -4591,7 +4845,7 @@ function itemAsig(x) {
 }
 /** An export item as the server needs it to mix its sound again (0.13.3). */
 function exportItem(x) {
-  const c = exportCut(x.s), it = { key: x.key, name: x.name, sig: itemSig(x), asig: itemAsig(x) };
+  const c = exportCut(x.s), it = { key: x.key, shot: x.s.id, name: x.name, sig: itemSig(x), asig: itemAsig(x) };
   if (c.length) it.cut = { start: c.trim_in / FPS, dur: c.length / FPS };
   if (c.song_len) Object.assign(it, { song_at: c.song_at, song_len: c.song_len });
   return it;
@@ -4620,7 +4874,7 @@ async function exportPrepare(job) {
   await layoutReady();                           // 0.15.0: the records need this project's layout
   const items = approvedForExport();
   const r = await api(`/longshot/approved/${encodeURIComponent(P().slug)}`, { method: "POST",
-    body: { mode: "keep", variant: expVariant(), sig: upSig(), prores: !!P().settings.prores_master, items: items.map(exportItem),
+    body: { mode: "keep", variant: expVariant(), sig: upSig(), prores: !!P().settings.prores_master, items: items.map(exportItem), hold: exportHold(),
       song: songMode() ? { file: P().audio.file, subfolder: P().audio.subfolder || "" } : null } });
   job.exportTodo = r.todo || [];
   job.exportKept = (r.kept || []).length;
@@ -4663,21 +4917,26 @@ async function exportApproved() {
       body: { mode: "copy", song: songMode() ? { file: P().audio.file, subfolder: P().audio.subfolder || "" } : null,
         items: items.map((x) => {
           // 0.15.0: a Shot set to Refined exports its refined clip
-          const c = exportCut(x.s), it = { key: refChosen(x.s) ? refClipKey(x.s) : faceRefined(x.s) ? faceKey(x.s) : x.key, name: x.name };
+          const c = exportCut(x.s), it = { key: refChosen(x.s) ? refClipKey(x.s) : faceRefined(x.s) ? faceKey(x.s) : x.key, shot: x.s.id, name: x.name };
           if (c.length) it.cut = { start: c.trim_in / FPS, dur: c.length / FPS };
           if (c.song_len) Object.assign(it, { song_at: c.song_at, song_len: c.song_len });
           return it;
-        }) } });
+        }), hold: exportHold() } });
     exportedToast(r, skipped);
     stemsForExport();
   } catch (e) { toast("Export failed: " + e.message); }
 }
 
+/** 0.28.12: parts of the same export still waiting or running (besides this one). */
+function exportPartsLeft(b) {
+  const job = Q.jobs.find((j) => j.id === b.jobId);
+  return !!(job && job.exGroup) && Q.jobs.some((j) => j !== job && j.exGroup === job.exGroup && liveJob(j));
+}
 /** One export item as the server's mux needs it, from the nodes' outputs. */
 function exportMuxItem(b, i, outputs) {
   const it = (b.extra.items || [])[i], nd = (b.built.nodes.export || {})[String(i + 1)] || {};
   const ui = outputs[nd.video] || {};
-  return { name: it.name, key: it.key, sig: it.sig || null, asig: it.asig || "", video: (ui.chunk_video || [])[0] || null, master: (ui.chunk_master || [])[0] || null,
+  return { name: it.name, key: it.key, shot: it.shot || "", sig: it.sig || null, asig: it.asig || "", video: (ui.chunk_video || [])[0] || null, master: (ui.chunk_master || [])[0] || null,
     audio: ((outputs[nd.audio] || {}).longshot_audio || [])[0] || null };
 }
 /** 0.28.6: each exported clip is finished (sound added, named, into its folder) as soon as its
@@ -4721,7 +4980,7 @@ async function exportDone(b, outputs) {
     const r0 = await api(`/longshot/approved/${encodeURIComponent(P().slug)}`, { method: "POST", body: { mode: "mux", items, sig: b.extra.sig || null, variant: b.extra.variant || "" } });
     const r = Object.assign({}, r0, { files: [...(b.muxFiles || []), ...(r0.files || [])], subfolder: r0.subfolder || b.muxSub });
     exportedToast(r, b.extra.skipped, b.extra.kept);
-    stemsForExport();
+    if (!exportPartsLeft(b)) stemsForExport();     // 0.28.12: once, after the last part
   } catch (e) { S.error = "Finishing the export failed: " + e.message; }
   if (b.extra.variant === "VSR") await relayFreeRam((b.extra.items || []).length);
 }
@@ -4734,6 +4993,28 @@ function takesWithoutClips() {
     for (const t of S.takes[s.id] || []) if (!S.clips[takeStem(t.name)]) out.push({ take: t.name });
   }
   return out;
+}
+
+/** 0.32.3: redraw a list in place. Children whose markup is unchanged (matched by data-tl /
+ *  data-cut) are kept as they are, so a long timeline doesn't reload every thumbnail each time
+ *  one Shot changes; only the changed ones are swapped in. */
+function patchKids(el, html) {
+  const t = document.createElement("template");
+  t.innerHTML = html;
+  const keyOf = (n) => {
+    if (n.nodeType !== 1) return null;
+    const b = n.getAttribute("data-tl"), c = n.getAttribute("data-cut");
+    return b !== null ? "b:" + b : c !== null ? "c:" + c : null;
+  };
+  const old = new Map();
+  for (const n of el.children) { const k = keyOf(n); if (k && !old.has(k)) old.set(k, n); }
+  const out = [];
+  for (const n of [...t.content.children]) {
+    const k = keyOf(n), h = n.outerHTML, o = k ? old.get(k) : null;
+    if (o && o.__h === h) { out.push(o); old.delete(k); }
+    else { n.__h = h; out.push(n); }
+  }
+  el.replaceChildren(...out);
 }
 
 function buildTL() {
@@ -4752,7 +5033,9 @@ function buildTL() {
   const half = (Number(P() && P().settings.overlap) || 22) / 24 / 2;
   const entries = [];
   for (const s of act) {
-    const r = rowOf(s), key = s.kind !== "clip" && isRendered(s) ? takeStem(s.take) : null;
+    // 0.32.1: a Shot that's queued or rendering again keeps showing its last finished take
+    const prior = s.kind !== "clip" && !isRendered(s) && s.status === "queued" && !!s.take;
+    const r = rowOf(s), key = s.kind !== "clip" && (isRendered(s) || prior) ? takeStem(s.take) : null;
     const c = key ? S.clips[key] : null;
     let e;
     if (exact) e = { src: loUrl, off: r.start, dur: r.end - r.start, kind: "video" };
@@ -4764,7 +5047,8 @@ function buildTL() {
     else if (r && loUrl) e = { src: loUrl, off: r.start, dur: r.end - r.start, kind: "video" };
     else e = { src: null, off: 0, dur: Math.max(0.5, Number(s.seconds) || 1), kind: "gap" };
     e.thumb = c && c.thumb ? clipFile(key, ".jpg") : null;
-    Object.assign(e, { id: s.id, rendered: isRendered(s), noclip: isRendered(s) && !e.src, join: s.join });
+    Object.assign(e, { id: s.id, rendered: isRendered(s), noclip: isRendered(s) && !e.src, join: s.join,
+      prior: prior && !!e.src });
     entries.push(e);
   }
   if (!exact) {
@@ -5644,7 +5928,7 @@ function stepFrame(dir) {
 // Item 10: a click must always land. Rebuilding a button between pointerdown and
 // click (e.g. a blur commits a field and re-renders) swallows the click, so
 // rebuilds wait until the pointer is released and its click has fired.
-let pointerHeld = false, heldTimer = null;
+let pointerHeld = false, heldTimer = null, dragHold = false;
 const deferred = new Set();
 document.addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
@@ -5663,7 +5947,7 @@ document.addEventListener("pointercancel", releasePointer, true);
 document.addEventListener("pointermove", (e) => { if (pointerHeld && e.buttons === 0) releasePointer(); }, true);
 window.addEventListener("blur", releasePointer);
 function deferIfHeld(what) {
-  if (!pointerHeld) return false;
+  if (!pointerHeld && !dragHold) return false;      // 0.31.1: nor while a Shot is dragged (its gap stays put)
   deferred.add(what);
   return true;
 }
@@ -5896,6 +6180,7 @@ function renderCast() {
           <button class="label-view" data-action="edit-cast" title="Edit label and description">${esc(c.label) || '<i class="muted">no label</i>'}</button></div>
         ${badge ? `<div>${badge}</div>` : ""}${voiceTag(c)}
         <button class="desc-view" data-action="edit-cast" title="Edit label and description">${esc(c.desc) || "<i>Add a description…</i>"}</button>
+        ${retPick("cast", c)}
         <select data-relink="cast" aria-label="Reference image file">${inputOptions("images", c.subfolder, c.image, "Choose an image…")}</select>
         ${tools}
       </div>
@@ -6083,6 +6368,7 @@ function videoCard(v) {
           : short ? `<span class="warn">${len.toFixed(2)} s: H3 wants ${REF_VIDEO_MIN_S}–${REF_VIDEO_MAX_S} s.</span>`
           : `${esc(v.role)}${v.has_audio === false ? " · no sound" : v.sound ? ` · with its sound${L && L.a ? ` <span class="pic">${esc(L.a)}</span>` : ""}` : " · picture only"}`}</div>
         <button class="desc-view" data-action="edit-video" title="Edit this video reference">${esc(v.desc) || "<i>Add a description…</i>"}</button>
+        ${retPick("video", v)}
         ${missing ? `<div class="missing">Missing: ${esc(v.original_name || v.file)}</div>` : ""}
         <div class="muted small voice-file" title="${esc((v.subfolder ? v.subfolder + "/" : "") + v.file)}">${esc(v.original_name || v.file || "No file")}${v.file ? ` · ${st.toFixed(2)}–${(st + len).toFixed(2)} s` : ""}</div>
       </div>
@@ -6232,6 +6518,30 @@ function pickVoices(targetId) {
   inp.click();
 }
 
+/** 0.29.0: the Style panel's Retention lines that name one marker and one card: [{line, card, marker}]. */
+function retMovable() {
+  const p = P(), out = [];
+  const cards = [...p.cast, ...(p.videos || [])].filter((c) => (c.label || "").replace(/[<>]/g, "").trim());
+  for (const line of String(p.style.retention || "").split("\n")) {
+    const marks = RET_MARKERS.filter((m) => line.includes(m)), tags = line.match(/<[^<>\n]{1,80}>/g) || [];
+    if (marks.length !== 1 || tags.length !== 1) continue;
+    const t = tags[0].toLowerCase();
+    const card = cards.find((c) => `<${c.label.replace(/[<>]/g, "").trim()}>`.toLowerCase() === t);
+    if (card) out.push({ line, card, marker: marks[0] });
+  }
+  return out;
+}
+function retToCards() {
+  const mv = retMovable();
+  if (!mv.length) return;
+  const gone = new Set(mv.map((x) => x.line));
+  for (const x of mv) x.card.retention = x.marker;
+  P().style.retention = String(P().style.retention || "").split("\n").filter((l) => !gone.has(l)).join("\n").trim();
+  refChangedQuietly("Retention");
+  commit();
+  toast(`${mv.length} retention line${mv.length > 1 ? "s" : ""} moved to ${mv.length > 1 ? "their cards" : "its card"}.`);
+}
+
 const STYLE_FIELDS = [["summary", "Summary", 2], ["retention", "Retention", 1], ["style_line", "Style line", 3],
   ["soundscape", "Soundscape", 2], ["music", "Music", 1]];
 
@@ -6243,7 +6553,11 @@ function renderStyle() {
   const st = P().style;
   $("style").innerHTML = STYLE_FIELDS.map(([k, label, rows]) =>
     (k === "summary" ? taskTypesHTML() : "") +
-    `<label for="f-${k}">${label}</label><textarea class="fit" id="f-${k}" data-style="${k}" rows="${rows}">${esc(st[k])}</textarea>`).join("");
+    `<label for="f-${k}">${label}</label>` + (k === "retention"
+      // 0.29.1: the note sits under the box, in the same column (the grid keeps its two columns)
+      ? `<div class="ret-cell"><textarea class="fit" id="f-${k}" data-style="${k}" rows="${rows}" placeholder="Optional: your own lines. Cards with a Retention marker add theirs to each Shot that names them.">${esc(st[k])}</textarea>` +
+        (retMovable().length ? `<div class="muted small ret-move">${retMovable().length} line${retMovable().length > 1 ? "s" : ""} here could live on the cards instead <button class="ghost sm" data-action="ret-to-cards" title="Each line with one marker and one card's label sets that card's Retention and leaves this box">Move to cards</button></div>` : "") + "</div>"
+      : `<textarea class="fit" id="f-${k}" data-style="${k}" rows="${rows}">${esc(st[k])}</textarea>`)).join("");
   fitAll($("style"));
 }
 
@@ -6378,6 +6692,7 @@ const CHIP_HELP = {
   cutaway: "B-roll: a hard cut, with the last frame of the Shot before as a reference picture (like Context). The Shot after it continues from the Shot before the cutaway, as if it weren't there.",
   bridgeIn: "pinned at both ends: flows from the Shot before into the Shot after, though that one starts with a Cut. Once it's rendered, the Shot after carries on from it (its take stays).",
   bridge: "pinned at both ends: flows from the Shot before into the Shot after.",
+  loop: "Loops to Itself: a fresh start that opens and ends on the same frames, so it plays round seamlessly (the take it had when Loop was chosen gives the opening; with none, it renders once first for it, then again as the loop). The film hides its first frames so the loop is exact; exports trim them too. Loops to another Shot: continues from the Shot before and ends on that Shot's opening frames (a Bridge back into it, 1 > 2 > 1).",
 };
 function chipKey(s) {
   const j = chipJoin(s);
@@ -6450,14 +6765,20 @@ function shotRowHTML(s) {
   // the join chip: how ▶ renders it, from the rendered Shots next to it
   const actR = active(), prevR = !s.bypassed && actR.indexOf(s) > 0 ? mainPrev(actR, actR.indexOf(s)) : null;   // 0.22.1: past cutaways
   const cj = chipJoin(s), opts = chipOptions(s);
-  const icon = { bridge: chipSides(s).prev || !chipSides(s).next ? "↔" : "↘", lead: "↘", bridgeIn: "↔", cutaway: "↪", alt: "⇄", from: "→", context: "⧉", cut: "|" }[cj];
+  const icon = { bridge: chipSides(s).prev || !chipSides(s).next ? "↔" : "↘", lead: "↘", bridgeIn: "↔", cutaway: "↪", alt: "⇄", from: "→", context: "⧉", cut: "|", loop: "∞" }[cj];
   const joinChip = !s.bypassed && s.kind !== "clip"
     ? `<button class="join-chip j-${esc(cj)}${opts.length < 2 ? " only" : ""}" data-action="cycle-join" title="${esc(chipName(s) + ": " + CHIP_HELP[chipKey(s)])}${
       (() => { const nb = chipNear(s), odd = [nb.prev, nb.next].filter(otherSize);
         return odd.length ? esc(` ${odd.map(titleOf).join(" and ")} ${odd.length > 1 ? "are" : "is"} another size, so not pinned to (a hard cut there).`) : ""; })()}${
       opts.length < 2 ? " No Shot next to it, so Cut is the only choice." : ` Click to switch: ${opts.map((o) => chipName(s, o)).join(" → ")}.`}">${icon} ${chipName(s)}</button>` : "";
   // 0.24.0: the Shot it takes its frame from (180°: 2 back); none when its Context frame is Off
-  const srcR = prevR && (s.context_frame || P().settings.context_frame || "soft") !== "off" ? ctxSource(actR, actR.indexOf(s)) : null;
+  // 0.28.10: not when the chip (or Frame from) changed since the take: the join notice offers that re-render
+  const made = s.context_made || (() => {      // takes from before 0.28.10: from the Shot before = made as Context
+    const pv = prevR, k = pv ? (pv.kind === "clip" ? `clip:${pv.id}` : pv.take) : null;
+    return s.context_from && k && s.context_from === k ? "ctx|" : null;
+  })();
+  const sameWay = !made || made === `${s.alt ? "alt" : "ctx"}|${s.context_pick || ""}`;
+  const srcR = prevR && sameWay && (s.context_frame || P().settings.context_frame || "soft") !== "off" ? ctxSource(actR, actR.indexOf(s)) : null;
   const ctxTake = s.join === "context" && s.status !== "queued" && s.context_from && srcR &&
     (srcR.kind === "clip" ? `clip:${srcR.id}` : srcR.take) !== s.context_from;
   // 0.17.11: or the frame moved (a trim on the Shot before, or the edit point)
@@ -6477,7 +6798,7 @@ function shotRowHTML(s) {
           <span class="chip" style="background:${L.chipBg};color:${L.chipFg};border-color:${chipBorder}">${L.label}</span></span>
         </button>
         <div class="shot-tools">
-          ${promptFlag}${lsFlag}${acrossFlag(s)}${promptBtn}${joinChip}${ctxBtn}
+          ${promptFlag}${lsFlag}${acrossFlag(s)}${noDialogueFlag(s)}${promptBtn}${ctxBtn}${joinChip}
           ${canReroll ? `<button class="icon lg reroll" data-action="reroll-shot" title="Reroll ${title} (new seed)" aria-label="Reroll ${title}">⟳</button>` : ""}
           <button class="icon lg${s.bypassed ? " on" : ""}" data-action="bypass-shot" aria-pressed="${s.bypassed}" title="${s.bypassed ? "Turn shot back on" : "Bypass shot"}">${POWER}</button>
           <button class="icon lg x" data-action="remove-shot" title="Remove" aria-label="Remove ${title}">${CROSS}</button>
@@ -6817,38 +7138,120 @@ function dndTarget(e) {
   const lower = e.clientY > r.top + r.height / 2;
   return { el: card, shot: t, after: flip ? !lower : lower };
 }
+// 0.31.1: while a Shot is dragged, the cards part where it will land (a gap the height of the
+// card), a label by the pointer says where that is, and the card settles in with a glow.
+const GAP = { el: null, key: null, t: null, h: 64, label: null, landed: null };
+const landedCls = (s) => GAP.landed && GAP.landed.id === s.id && Date.now() - GAP.landed.at < 1500 ? " ls-landed" : "";
+function gapLabel(text, x, y) {
+  if (!GAP.label) {
+    GAP.label = document.createElement("div");
+    GAP.label.className = "drag-label";
+    (document.fullscreenElement || document.body).appendChild(GAP.label);
+  }
+  if (text !== null) GAP.label.textContent = text;
+  GAP.label.hidden = !GAP.label.textContent;
+  GAP.label.style.left = Math.min(x + 18, window.innerWidth - GAP.label.offsetWidth - 8) + "px";
+  GAP.label.style.top = Math.min(y + 14, window.innerHeight - GAP.label.offsetHeight - 8) + "px";
+}
+function gapClose(now = false) {
+  const g = GAP.el;
+  GAP.el = null; GAP.key = null;
+  if (!g) return;
+  if (now || matchMedia("(prefers-reduced-motion: reduce)").matches) { g.remove(); return; }
+  g.style.height = "0px";
+  g.classList.add("closing");
+  setTimeout(() => g.remove(), 200);
+}
+function gapOpen(t) {
+  const key = t.shot.id + (t.after ? ">" : "<");
+  if (GAP.key === key && GAP.el && GAP.el.isConnected) return;
+  gapClose();
+  const g = document.createElement("div");
+  g.className = "drop-gap";
+  g.style.height = "0px";
+  if (t.after) t.el.after(g); else t.el.before(g);
+  GAP.el = g; GAP.key = key;
+  void g.offsetHeight;
+  g.style.height = GAP.h + "px";
+}
+/** Where a drop on `t` puts Shot s, in words (the Shots as they're numbered now). */
+function gapText(s, t) {
+  if (t.group) { const g = groupById(t.group); return `${titleOf(s)} → into ${g ? g.name : "the group"}`; }
+  const p = P(), from = p.shots.indexOf(s), to = p.shots.indexOf(t.shot) + (t.after ? 1 : 0);
+  if (to === from || to === from + 1) return `${titleOf(s)} stays where it is`;
+  const vis = (x) => x && x !== s && !x.bypassed;
+  let a = to - 1; while (a >= 0 && !vis(p.shots[a])) a--;
+  let b = to; while (b < p.shots.length && !vis(p.shots[b])) b++;
+  const prev = p.shots[a], next = p.shots[b];
+  return prev && next ? `${titleOf(s)} → between ${titleOf(prev)} and ${titleOf(next)}`
+    : next ? `${titleOf(s)} → first, before ${titleOf(next)}` : prev ? `${titleOf(s)} → last, after ${titleOf(prev)}` : titleOf(s);
+}
+function dragDone() {
+  DND.id = null;
+  GAP.t = null;
+  dndClear();
+  gapClose(true);
+  if (GAP.label) { GAP.label.remove(); GAP.label = null; }
+  document.querySelectorAll(".dragging").forEach((x) => x.classList.remove("dragging"));
+  if (dragHold) { dragHold = false; setTimeout(flushDeferred, 0); }
+}
 document.addEventListener("dragstart", (e) => {
   const row = e.target.closest && e.target.closest("[data-drag-shot]");
   if (!row || e.target.closest("input, textarea, select")) return;
   DND.id = row.dataset.dragShot;
   e.dataTransfer.effectAllowed = "move";
   try { e.dataTransfer.setData("text/plain", "h3shot:" + DND.id); } catch (err) { /* ignore */ }
-  row.closest(".shot, .clip-card")?.classList.add("dragging");
+  const card = row.closest(".shot, .clip-card");
+  card?.classList.add("dragging");
+  GAP.h = Math.max(48, Math.min(140, card ? card.getBoundingClientRect().height : 64));
+  dragHold = true;
 });
 document.addEventListener("dragover", (e) => {
   if (!DND.id) return;
-  const t = dndTarget(e);
-  dndClear();
-  if (!t) return;
+  const s = shotById(DND.id);
+  // over the gap itself (or between cards): the drop goes where the gap is
+  const inGap = e.target.closest && e.target.closest(".drop-gap");
+  const inList = e.target.closest && e.target.closest("#shots");
+  const t = inGap ? null : dndTarget(e);
+  if (!t) {
+    if ((inGap || inList) && GAP.t) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      gapLabel(null, e.clientX, e.clientY);
+      return;
+    }
+    dndClear(); gapClose(); GAP.t = null;
+    if (GAP.label) { GAP.label.textContent = ""; GAP.label.hidden = true; }
+    return;
+  }
   e.preventDefault();
   e.dataTransfer.dropEffect = "move";
-  t.el.classList.add(t.group ? "drop-into" : t.after ? "drop-after" : "drop-before");
+  dndClear();
+  GAP.t = t;
+  if (t.group) { gapClose(); t.el.classList.add("drop-into"); }
+  else {
+    const p = P(), from = p.shots.indexOf(s), to = p.shots.indexOf(t.shot) + (t.after ? 1 : 0);
+    if (to === from || to === from + 1) gapClose(); else gapOpen(t);
+  }
+  gapLabel(gapText(s, t), e.clientX, e.clientY);
 });
 document.addEventListener("drop", (e) => {
   if (!DND.id) return;
-  const t = dndTarget(e);
+  const inGap = e.target.closest && e.target.closest(".drop-gap, #shots");
+  const t = dndTarget(e) || (inGap ? GAP.t : null);
   const s = shotById(DND.id);
-  dndClear();
-  DND.id = null;
+  dragDone();
   if (!t) return;
   e.preventDefault();
+  const before = P().shots.indexOf(s), grp = s && s.group;
   dropShot(s, t);
+  if (s && (P().shots.indexOf(s) !== before || s.group !== grp)) {
+    // 0.31.1: the card settles in its new place (drawn with the glow when the list is next drawn)
+    GAP.landed = { id: s.id, at: Date.now() };
+    renderShots();
+  }
 });
-document.addEventListener("dragend", () => {
-  DND.id = null;
-  dndClear();
-  document.querySelectorAll(".dragging").forEach((x) => x.classList.remove("dragging"));
-});
+document.addEventListener("dragend", dragDone);
 
 async function groupDelete(g) {
   const list = groupShots(g.id);
@@ -6978,7 +7381,9 @@ function renderShotsNow() {
     const title = s.bypassed ? "Bypassed" : "Shot " + numOf(s.id);
     const open = S.open === s.id;
     const canReroll = !s.bypassed && s.status === "approved" && (!!s.take || !!lastRowFor(s.id));
-    const takes = !s.bypassed && s.status !== "queued" ? takeNav(s) : "";
+    // 0.28.15: a Shot sent back to render by a change (Cast & Scenes, settings) still shows its takes,
+    // so you can go back to one instead of rendering again
+    const takes = !s.bypassed && (s.status !== "queued" || (s.take && (s.was_rendered || s.was_approved))) ? takeNav(s) : "";
     const ro = "";      // 0.17.23: length and seed can change mid-render (the render keeps what it started with)
     const body = open ? `<div class="shot-body">
         <textarea class="field fit" data-shot-field="text" rows="3" aria-label="${title} text">${esc(s.text)}</textarea>
@@ -6986,6 +7391,9 @@ function renderShotsNow() {
           <label class="lbl-row">Seconds <input type="number" step="0.1" min="0.1" data-shot-field="seconds" value="${esc(s.seconds)}" style="width:72px"${ro}></label>
           ${s.join === "context" && s.kind !== "clip" ? `<label class="lbl-row" title="The frame this Shot gets from the Shot before it (0.23.2)">Context frame <select data-shot-ctx aria-label="Context frame">${[["", `Project (${({ soft: "small + soft", full: "full", off: "off" })[P().settings.context_frame || "soft"]})`], ["soft", "Small + soft"], ["full", "Full"], ["off", "Off"]].map(([v, t]) => `<option value="${v}"${(s.context_frame || "") === v ? " selected" : ""}>${t}</option>`).join("")}</select></label>` : ""}
           ${s.join === "context" && s.kind !== "clip" ? ctxPickHTML(s) : ""}
+          ${s.loop && s.kind !== "clip" && chipJoin(s) === "loop" && lsAtLeast(1, 12, 1) ? loopPickHTML(s) : ""}
+          ${s.kind !== "clip" && s.join === "context" && chipNear(s).prev && lsAtLeast(1, 11, 0) ? `<label class="lbl-row" title="Pulls this Shot's colour and brightness toward the Shot its frame comes from (Frame from), the whole Shot through, by a bounded step (strength: Colour lock in Advanced). For a new angle that should match the light of the Shot it cuts from. Costs nothing.">
+            <input type="checkbox" data-shot-lock${s.colour_lock ? " checked" : ""}> Colour lock</label>` : ""}
           ${s.kind !== "clip" && !isCut(s) && chipNear(s).prev && lsAtLeast(1, 10, 0) ? `<label class="lbl-row" title="Before this Shot is pinned to the end of the Shot before it, those frames get their colour and brightness pulled back toward the start of the chain (Colour lock ${esc(P().settings.handoff_colour)} in Advanced). Stops colour and brightness burn on long chains of static Shots; costs nothing. Unticked, the Shot is pinned as it always was."><input type="checkbox" data-shot-lock${s.colour_lock ? " checked" : ""}> Colour lock</label>
           <label class="lbl-row" title="Before this Shot is pinned to the end of the Shot before it, those frames are redrawn at the Tail refresh denoise (Advanced: ${esc(P().settings.handoff_refresh)}, ${esc(P().settings.handoff_steps)} steps), which cleans grain built up on long chains of static Shots. Adds a short pass (about a minute at 1.2 MP)."><input type="checkbox" data-shot-refresh${s.tail_refresh ? " checked" : ""}> Refresh handoff</label>` : ""}
           ${s.kind !== "clip" && !isCut(s) && chipNear(s).prev && lsAtLeast(1, 10, 0) && s.colour_lock ? `<label class="lbl-row" title="Tick it where the light is meant to change (lights go off, going outside): this Shot isn't colour-locked, and the Shots after it lock to it instead."><input type="checkbox" data-shot-reset${s.colour_reset ? " checked" : ""}> Let colour change</label>` : ""}
@@ -7016,7 +7424,7 @@ function renderShotsNow() {
           <button class="ghost sm" data-action="insert-after" title="Insert a new Shot after this one">⊕ Shot after</button>
         </div>
         </div>` : "";
-    return mark + `<div class="shot${state === "review" ? " review" : ""}${s.bypassed ? " off" : ""}" data-shot="${esc(s.id)}">${tiles(s)}
+    return mark + `<div class="shot${state === "review" ? " review" : ""}${s.bypassed ? " off" : ""}${!s.bypassed && s.id === renderingId() ? " rendering" : !s.bypassed && s.status === "queued" && jobFor(s.id) ? " queued" : ""}${landedCls(s)}" data-shot="${esc(s.id)}">${tiles(s)}
       <div class="shot-row" draggable="true" data-drag-shot="${esc(s.id)}">${shotRowHTML(s)}</div>${body}</div>`;
   }
   $("add-shot").innerHTML = `${PLUS} Add Shot ${active().length + 1}`;
@@ -7049,7 +7457,7 @@ function clipCard(s) {
   const row = lastRowFor(s.id);
   const cut = !s.bypassed && row && row.seam === "mismatch"
     ? '<span class="flag cut" title="The Shot before this clip doesn\'t lead into it yet. Render it (or switch this join to Cut).">↯ not bridged</span>' : "";
-  return `<div class="shot clip${s.bypassed ? " off" : ""}${missing ? " missing" : ""}" data-shot="${esc(s.id)}">
+  return `<div class="shot clip${s.bypassed ? " off" : ""}${missing ? " missing" : ""}${landedCls(s)}" data-shot="${esc(s.id)}">
     <div class="shot-row" draggable="true" data-drag-shot="${esc(s.id)}">
       <button class="shot-head" data-action="toggle-shot" aria-expanded="${open}">
         <span class="sdot" style="background:${L.dot};color:${L.fg}">${L.icon}</span>
@@ -7083,7 +7491,7 @@ function renderViewer() {
   const strip = $("tl-strip");
   strip.classList.toggle("two", !!TL.two);
   tlSetHeight(TLV.h);
-  strip.innerHTML = total ? (TL.blocks || []).map((bl) => {
+  patchKids(strip, total ? (TL.blocks || []).map((bl) => {
     const e = bl.e, sh = shotById(bl.id);
     if (!sh) return "";
     const off = takesLocked(sh);
@@ -7094,18 +7502,19 @@ function renderViewer() {
         <button class="tl-arrow" data-action="tl-take" data-dir="-1"${i <= 0 || off ? " disabled" : ""} aria-label="Previous take of ${esc(titleOf(sh))}">◀</button>
         <span>${i + 1}/${list.length}</span>
         <button class="tl-arrow" data-action="tl-take" data-dir="1"${i < 0 || i >= list.length - 1 || off ? " disabled" : ""} aria-label="Next take of ${esc(titleOf(sh))}">▶</button></div>` : "";
-    const why = !e.rendered ? "not rendered yet" : e.noclip ? "its clip is being made" : st;
+    const why = e.prior ? (sh.id === renderingId() ? "rendering a new take; this is its last finished one" : "queued for a new take; this is its last finished one")
+      : !e.rendered ? "not rendered yet" : e.noclip ? "its clip is being made" : st;
     const movable = !dragBlocked(sh);
     const pct = (x) => (bl.dur > 0 ? Math.max(0, Math.min(100, (x / bl.dur) * 100)) : 0);
     const hide = (bl.hl ? `<span class="tl-hide l" style="width:${pct(bl.hl)}%" aria-hidden="true"></span>` : "") +
       (bl.hr ? `<span class="tl-hide r" style="width:${pct(bl.hr)}%" aria-hidden="true"></span>` : "");
-    return `<div class="tl-block st-${st}${S.focus === e.id ? " focus" : ""}${e.src ? "" : " gap"}${bl.track ? " t1" : ""}${movable ? " movable" : ""}" data-tl="${esc(e.id)}"
+    return `<div class="tl-block st-${st}${S.focus === e.id ? " focus" : ""}${sh.id === renderingId() ? " rendering" : ""}${e.src ? "" : " gap"}${e.prior ? " prior" : ""}${bl.track ? " t1" : ""}${movable ? " movable" : ""}" data-tl="${esc(e.id)}"
         style="left:${(bl.start / total) * 100}%;width:${(bl.dur / total) * 100}%">
       <button class="tl-pick" data-action="tl-pick" title="${esc(titleOf(sh))} · ${esc(why)}${movable ? " · drag to move it between its neighbours" : ""} · click to go there"
         ${e.thumb ? `style="background-image:url('${esc(e.thumb)}')"` : ""}><span class="tl-num">${sh.kind === "clip" ? "▶" : "S"}${numOf(sh.id)}${isAligned(sh) ? ' <span class="tl-aligned" title="Aligned">✓</span>' : ""}</span></button>
       ${hide}${nav}${trimHandles(sh)}</div>`;
   }).join("") + (TL.cuts || []).map((c) => `<div class="tl-cut" data-cut="${esc(c.id)}" style="left:${(c.at / total) * 100}%"
-      title="Edit point: the film switches from ${esc(titleOf(shotById(c.prev)))} to ${esc(titleOf(shotById(c.id)))} here. Drag it anywhere in the overlap (nothing re-renders)."></div>`).join("") : "";
+      title="Edit point: the film switches from ${esc(titleOf(shotById(c.prev)))} to ${esc(titleOf(shotById(c.id)))} here. Drag it anywhere in the overlap (nothing re-renders)."></div>`).join("") : "");
   // 0.17.19: each group's name over its Shots
   {
     const spans = new Map();
@@ -7208,10 +7617,17 @@ function renderDecision() {
     const pct = progressOf(b);
     const label = b.phase === "queued" ? b.label + " · waiting in ComfyUI's queue"
       : b.phase === "saving" ? b.label + " · decoding & saving" : b.label;
+    // 0.31.5: a Shot under review that isn't part of this render can be approved meanwhile
+    const rvF = reviewShot();
+    const rvB = rvF && !inRender(rvF) ? rvF : active().find((x) => x.status === "review" && !inRender(x));
+    const canAp = rvB && !inRender(rvB) && runEnd() !== Infinity && !missingRefs().length;
+    const waiting = active().filter((x) => x.status === "review" && !inRender(x)).length;
+    const apRow = canAp ? `<div class="busy-approve"><span class="muted small">${esc(titleOf(rvB))} is ready for review${waiting > 1 ? ` · ${waiting} Shots waiting (click one to pick it)` : ""}</span>
+      <button class="ghost sm approve" data-action="approve" title="Approve ${esc(titleOf(rvB))}: its take is kept and nothing renders. The render that's running carries on.">✓ Approve ${esc(titleOf(rvB))}</button></div>` : "";
     el.innerHTML = `${errBox}<div class="busy-top"><span>${esc(label)}</span><span class="mono muted">${pct}%</span></div>
       <div class="bar"><div style="width:${pct}%"></div></div>
       <div class="busy-foot"><span class="busy-note">${esc(b.note + etaOf(b))}</span>
-      <button class="stop" data-action="stop">Stop</button></div>`;
+      <button class="stop" data-action="stop">Stop</button></div>${apRow}`;
     layoutStage();
     return;
   }
@@ -7220,7 +7636,7 @@ function renderDecision() {
   if (rv && nx) line = `Happy with ${titleOf(rv)}? Continue approves it and renders ${titleOf(nx)}.`;
   else if (rv && renderedAfter(rv).length) line = `Happy with this take of ${titleOf(rv)}? Approve keeps it; the Shots after it are unchanged.`;
   else if (rv) line = `${titleOf(rv)} is the last shot. Approve it to finish the chain.`;
-  else if (nx && numOf(nx.id) === 1 && !active().some((s) => s.status === "approved")) {
+  else if (nx && active()[0] === nx && !active().some((s) => s.status === "approved")) {
     line = nx.was_approved ? "A shared change needs every shot rendered again. Render Shot 1 to start."
       : "Render Shot 1 to start. Each Continue approves the shot you're reviewing and renders the next.";
   } else if (nx && nx.cleared) line = `${titleOf(nx)} was cleared. Render it${pinnedNote(nx) ? ` (${pinnedNote(nx)})` : ""}, or press its ▶ to render it on its own.`;
@@ -7291,7 +7707,7 @@ function renderDecision() {
         <button class="primary go" data-action="${mainAction}" data-up="0"${mainOff || off ? " disabled" : ""} title="The joined film at its own size (no upscale), saved as the final${P().settings.prores_master ? ", with the ProRes master" : ""}">${esc(mainLabel)}</button>
         <button class="primary go" data-action="${mainAction}" data-up="1"${(mainAction === "final" && finQueued(true)) || off ? " disabled" : ""} title="Upscaled with RTX Super Resolution (${esc(v.scale)}× ${esc(v.quality)}, from Settings)${P().settings.prores_master ? ", with the ProRes master" : ""}">${esc(upLabel)}</button>
       </span>` : `<button class="primary go" data-action="${mainAction}"${mainAction === "approve-final" ? ' data-up="0"' : ""}${mainOff || off ? " disabled" : ""}>${esc(mainLabel)}</button>`}
-      <button class="ghost" data-action="reroll" title="Reroll ${esc(titleOf(rv))}"${!rv || off || rvJob ? " disabled" : ""}>⟳ Reroll</button>
+      ${(() => { const rt = rerollTarget(); return `<button class="ghost" data-action="reroll" title="${rt ? `Reroll ${esc(titleOf(rt))}${rt.status === "approved" ? " (approved: a new take with a new seed; its current take stays in Take history)" : ""}` : "Select a Shot to reroll"}"${!rt || off || jobFor(rt.id) ? " disabled" : ""}>⟳ Reroll</button>`; })()}
     </div>${sub ? `<div class="dec-sub">${sub}</div>` : ""}`;
   layoutStage();
 }
@@ -7822,6 +8238,12 @@ function renderSettings() {
         <button data-action="ctx-frame" data-v="soft" aria-pressed="${(s.context_frame || "soft") === "soft"}" title="A quarter of the render's area and blurred: the place, its layout, colour and light, but no figures to copy and fewer tokens next to the sheets">Small + soft</button>
         <button data-action="ctx-frame" data-v="full" aria-pressed="${s.context_frame === "full"}" title="The frame as it is (the behaviour before 0.23.2): more detail of props, more pull away from the sheets">Full</button>
         <button data-action="ctx-frame" data-v="off" aria-pressed="${s.context_frame === "off"}" title="No frame: a plain Cut; the location comes from your scene cards">Off</button>
+      </div>
+      <div class="ctx-soft-row" title="Small + soft: smaller and blurrier means less pull on the Shot (only the place, colour and light come through); larger and sharper keeps more of the set's detail. Default 50% and 5.">
+        <label class="lbl-row">Size <input type="number" min="10" max="100" step="5" data-ctxsoft="size" value="${esc(Math.round((Number(s.context_soft_size) || 0.5) * 100))}" style="width:64px"> %</label>
+        <label class="lbl-row">Blur <input type="number" min="0" max="40" step="1" data-ctxsoft="blur" value="${esc(s.context_soft_blur ?? 5)}" style="width:64px"></label>
+        <span class="muted small">for Small + soft (50% · 5 by default)</span>
+        <label class="lbl-row" title="The context frame's retention marker (any Context frame mode but Off). partially_preserved (default): keep the same place and light. weak_reference: loose guidance only, less pull but the room may drift. reference: the official spec's audio marker; untested on pictures.">Retention <select data-ctxret>${["partially_preserved", "reference", "weak_reference"].map((m) => `<option${(s.context_retention || "partially_preserved") === m ? " selected" : ""}>${m}</option>`).join("")}</select></label>
       </div></div>
     <div class="out-files">
       <div class="muted small">Videos are saved in output/longshot/${esc(P().slug)}/videos.</div>
@@ -7976,14 +8398,14 @@ function faceSig() {
   const s = P().settings, f = s.face, t = f.turbo;
   const who = faceIdentity();
   return hash36(JSON.stringify([f.model, f.steps, f.denoise, f.shift_video, t.on ? [t.lora, t.strength] : 0,
-    f.max_face, f.which, f.work, f.padding, f.follow, f.mask, f.feather, f.color, f.hold_audio, f.seed,
+    f.max_face, f.ref_h, f.fade, f.which, f.work, f.padding, f.follow, f.mask, f.feather, f.color, f.hold_audio, f.seed,
     (f.describe || "").trim(), who ? [who.image, who.subfolder, who.label] : 0, s.clip, s.video_vae,
     s.shift_audio, s.scheduler, s.sampler]));
 }
 /** The Cast member whose picture is the face's identity (only with a ref2va model). */
 function faceIdentity() {
   const f = P().settings.face;
-  if (!f.cast || isFl2va(f.model)) return null;
+  if (!f.cast) return null;          // 0.32.2: fl2va takes the picture too
   return (P().cast || []).find((c) => c.id === f.cast && c.image && !c.bypassed) || null;
 }
 const faceKey = (s) => s && s.take ? takeStem(s.take) + "__face" : null;
@@ -8007,7 +8429,14 @@ function faceSizes(s) {
   const size = sizeOf(P().settings), h = (size && size[1]) || r.h;
   return (r.faces || []).map((x) => Object.assign({}, x, { px: Math.round(x.size * h / (r.h || h)) }));
 }
-const smallFaces = (s) => (faceSizes(s) || []).filter((x) => x.px < Number(P().settings.face.max_face || 150));
+/** 0.32.0: the face size limit in pixels at the render's size now (it's kept for face.ref_h). */
+function faceLimit(f = P().settings.face) {
+  const size = sizeOf(P().settings), h = (size && size[1]) || f.ref_h || 1080;
+  return Math.round(Number(f.max_face || 150) * h / (Number(f.ref_h) || h));
+}
+/** Where the gradual fade starts (faces up to this get the whole redraw). */
+const faceFull = (f = P().settings.face) => Math.round(faceLimit(f) * (1 - Math.min(0.9, Number(f.fade) || 0)));
+const smallFaces = (s) => (faceSizes(s) || []).filter((x) => x.px < faceLimit());
 
 /** Look for faces in the rendered Shots' clips (CPU, a few seconds each), a few at a time. */
 async function faceScanMore() {
@@ -8057,7 +8486,7 @@ function faceSummaryText() {
   const f = P().settings.face;
   if (!f.model) return "choose a model";
   const n = active().filter(faceRefined).length;
-  return `${shortModel(f.model)} · under ${f.max_face} px · denoise ${Number(f.denoise).toFixed(2)}` +
+  return `${shortModel(f.model)} · under ${faceLimit(f)} px · denoise ${Number(f.denoise).toFixed(2)}` +
     ` · ${n ? `${n} Shot${n === 1 ? "" : "s"} refined` : "no Shot refined yet"}`;
 }
 
@@ -8137,7 +8566,7 @@ function renderFace() {
     else if (sizes === null) faces = "Looking for faces…";
     else if (!sizes.length) faces = "No faces found.";
     else faces = `${sizes.length} face${sizes.length === 1 ? "" : "s"} · ` + sizes.slice(0, 4).map((x) =>
-      `<span class="${x.px < f.max_face ? "face-small" : ""}">${x.px} px</span>`).join(", ") +
+      `<span class="${x.px < faceLimit(f) ? "face-small" : ""}" title="${x.px < faceFull(f) ? "redrawn fully" : x.px < faceLimit(f) ? "partly redrawn (between the fade's start and the limit)" : "left alone"}">${x.px} px</span>`).join(", ") +
       (small.length ? ` · ${small.length} to redraw` : " · none under the size");
     const keep = faceRefined(sh) ? "refined" : "original";
     const busy = Q.jobs.some((j) => liveJob(j) && j.slug === P().slug && j.spec.type === "face" && j.spec.target === sh.id);
@@ -8174,7 +8603,7 @@ function renderFace() {
     ${faceSwapHTML()}
     <div class="box face-card" style="margin-top:12px">
       <button class="fold" data-action="fold" data-fold="face-model" aria-expanded="${modelOpen}">
-        <span>Face model and faces${modelOpen ? "" : `<span class="muted small"> · ${esc(f.model ? shortModel(f.model) : "no model")} · ${esc(f.steps)} steps · denoise ${Number(f.denoise).toFixed(2)} · under ${esc(f.max_face)} px</span>`}</span>
+        <span>Face model and faces${modelOpen ? "" : `<span class="muted small"> · ${esc(f.model ? shortModel(f.model) : "no model")} · ${esc(f.steps)} steps · denoise ${Number(f.denoise).toFixed(2)} · under ${esc(faceLimit(f))} px</span>`}</span>
         <span class="muted chev">${modelOpen ? "Hide ▴" : "Show ▾"}</span></button>
       ${modelOpen ? `<div class="model-files" style="margin-top:10px">
       ${modelField("Face model", "diffusion_models", "face_model", `<select data-face="model" aria-label="Face refine model"${dis}>${fileOptions(o.models, f.model, "Choose a model…")}</select>`)}
@@ -8194,8 +8623,12 @@ function renderFace() {
       </div>
     </div>
     <div class="grid2" style="margin-top:12px">
-      <label class="lbl" title="Faces shorter than this, in pixels of the render, are redrawn; bigger ones are left alone">Redraw faces under (px)
-        <input type="number" min="16" max="2000" step="10" data-face="max_face" value="${esc(f.max_face)}"${dis}></label>
+      <div class="grid2" style="gap:10px">
+      <label class="lbl" title="Faces shorter than this, in pixels of the render at its size now, are redrawn; bigger ones are left alone. It scales with the resolution: change the render size and the limit follows, so the same faces are caught.">Redraw faces under (px)
+        <input type="number" min="16" max="2000" step="10" data-face="max_face" value="${esc(faceLimit(f))}"${dis}></label>
+      <label class="lbl" title="A gradual limit (needs H3 Long Shot 1.13.0): faces up to ${esc(faceFull(f))} px get the whole redraw, bigger ones less and less, and none from ${esc(faceLimit(f))} px up, so a face that grows or shrinks during a Shot eases in and out of the fix. 0: a hard limit.">Fade (%)
+        <input type="number" min="0" max="90" step="5" data-face="fade" value="${esc(Math.round((Number(f.fade) || 0) * 100))}"${dis}></label>
+      </div>
       <div class="lbl">Which faces
         <div class="seg" role="group" aria-label="Which faces">
           <button data-action="face-which" data-v="all" aria-pressed="${f.which !== "largest"}"${dis}>All small faces</button>
@@ -8203,8 +8636,8 @@ function renderFace() {
         </div></div>
     </div>
     <div class="grid2" style="margin-top:12px">
-      <label class="lbl" title="${fl ? "The fl2va model takes no reference pictures: the face keeps the identity it has in the take" : "The ref2va model gets this Cast picture as the face's identity (<Picture 1>)"}">Identity picture${fl ? " (ref2va only)" : ""}
-        <select data-face="cast"${!fl ? "" : " disabled"}><option value="">None · keep the take's face</option>${castOpts}</select></label>
+      <label class="lbl" title="${fl ? "This Cast picture goes in as the face's identity (<Picture 1>). The fl2va model was made for first and last frames, so how closely it follows a picture can vary: compare with and without." : "The ref2va model gets this Cast picture as the face's identity (<Picture 1>)"}">Identity picture
+        <select data-face="cast"${dis}><option value="">None · keep the take's face</option>${castOpts}</select></label>
       <label class="lbl" title="Added to the close-up's prompt, e.g. a young woman with freckles and red lipstick">Describe the face (optional)
         <input type="text" data-face="describe" value="${esc(f.describe || "")}" placeholder="e.g. a young woman with freckles"${dis}></label>
     </div>` : ""}
@@ -8904,7 +9337,7 @@ async function faceDone(b, outputs) {
     w: rep.width || 0, h: rep.height || 0, crops: (rep.crops || []).map((c) => ({ track: c.track, start: c.start, frames: c.frames, side: c.side })),
     tracks, note: rep.note || "", made: Date.now() };
   scheduleSave();
-  if (!rep.treated) toast(rep.note === "no regions" ? `${titleOf(s)}: the region is empty, nothing redrawn.` : rep.note === "no small faces" ? `${titleOf(s)}: no faces under ${P().settings.face.max_face} px, nothing redrawn.` : `${titleOf(s)}: nothing redrawn.`);
+  if (!rep.treated) toast(rep.note === "no regions" ? `${titleOf(s)}: the region is empty, nothing redrawn.` : rep.note === "no small faces" ? `${titleOf(s)}: no faces under ${faceLimit()} px, nothing redrawn.` : `${titleOf(s)}: nothing redrawn.`);
   else if (!S.swapped && P().shots.includes(s)) { renderFace(); openAB(s); }
 }
 
@@ -9078,7 +9511,13 @@ document.addEventListener("click", async (e) => {
   switch (a) {
     case "primary": primary(); break;
     case "fold": toggleFold(el.dataset.fold); break;
-    case "approve": { const rv = reviewShot(); if (rv && !shotGuard(rv)) { rv.status = "approved"; rv.was_approved = false; commit(); } break; }
+    case "approve": {
+      // 0.31.5: while a render runs, the Shot under review that isn't part of it
+      let rv = reviewShot();
+      if (rv && busyHere() && inRender(rv)) rv = active().find((x) => x.status === "review" && !inRender(x)) || rv;
+      if (rv && !shotGuard(rv)) { rv.status = "approved"; rv.was_approved = false; commit(); }
+      break;
+    }
     case "approve-next": {
       const rv = reviewShot();
       if (!rv || shotGuard(rv)) break;
@@ -9443,6 +9882,7 @@ document.addEventListener("click", async (e) => {
     case "pick-image": { const c = castOf(el); if (c) pickImages(c.id); break; }
     case "view-image": { const c = castOf(el); if (c && c.image && !["missing", "invalid"].includes(S.refState[c.id])) openLightbox(c.id); break; }
     case "edit-cast": openEditor(castOf(el)); break;
+    case "ret-to-cards": retToCards(); break;                           // 0.29.0
     case "editor-save": editorSave(); break;
     case "editor-cancel": closeEditor(); break;
     case "editor-zoom": if (editing && editing.kind === "cast") openLightbox(editing.id); break;
@@ -9848,6 +10288,18 @@ document.addEventListener("change", async (e) => {
     }
     return;
   }
+  if (el.dataset.shotLoopto !== undefined) {     // 0.30.1: which Shot a Loop loops back to
+    const s = shotOf(el);
+    if (s) {
+      s.loop_to = el.value || "";
+      s.join = loopTarget(s) && chipNear(s).prev ? "bridge" : "cut";
+      P().preview_dirty = true;
+      S.dry = null;
+      if (s.status !== "queued" && s.take) toast(`${titleOf(s)} loops to ${loopTarget(s) ? titleOf(loopTarget(s)) : "itself"} on its next render.`);
+      commit();
+    }
+    return;
+  }
   if (el.dataset.shotCtxfrom !== undefined) {     // 0.26.0: which Shot the frame comes from
     const s = shotOf(el);
     if (s) {
@@ -9857,6 +10309,27 @@ document.addEventListener("change", async (e) => {
       commit();
     }
     return;
+  }
+  if (el.dataset.retcard) {                      // 0.29.0: a card's retention marker
+    const card = el.dataset.retcard === "video" ? videoOf(el) : castOf(el);
+    if (card) {
+      card.retention = RET_MARKERS.includes(el.value) ? el.value : "";
+      refChangedQuietly("Retention");
+      commit();
+    }
+    return;
+  }
+  if (el.dataset.ctxret !== undefined) {         // 0.28.14: the context frame's retention marker
+    p.settings.context_retention = ["partially_preserved", "reference", "weak_reference"].includes(el.value) ? el.value : "partially_preserved";
+    toast(`Context, 180° and Cutaway Shots that render from now on mark their frame ${p.settings.context_retention}. Rendered ones keep their takes.`);
+    return commit();
+  }
+  if (el.dataset.ctxsoft) {                       // 0.28.13: Small + soft size and blur
+    const n = Number(el.value);
+    if (el.dataset.ctxsoft === "size") p.settings.context_soft_size = Math.min(1, Math.max(0.1, (Number.isFinite(n) ? n : 50) / 100));
+    else p.settings.context_soft_blur = Math.min(40, Math.max(0, Number.isFinite(n) ? n : 5));
+    toast("Context, 180° and Cutaway Shots on Small + soft that render from now on use the new frame. Rendered ones keep their takes.");
+    return commit();
   }
   if (el.dataset.shotCtx !== undefined) {         // 0.23.2: this Shot's context frame
     const s = shotOf(el);
@@ -9970,7 +10443,12 @@ document.addEventListener("change", async (e) => {
     else if (k === "steps") f.steps = num(1, 200, 10, true);
     else if (k === "denoise") f.denoise = num(0.05, 1, 0.3);
     else if (k === "shift_video") f.shift_video = num(0.5, 100, 4);
-    else if (k === "max_face") f.max_face = num(16, 2000, 150, true);
+    else if (k === "max_face") {
+      // 0.32.0: typed at the render's size now: kept for this height
+      f.max_face = num(16, 2000, 150, true);
+      const size = sizeOf(p.settings); f.ref_h = (size && size[1]) || f.ref_h || 1080;
+    }
+    else if (k === "fade") f.fade = num(0, 90, 40, true) / 100;
     else if (k === "work") f.work = num(256, 1536, 640, true);
     else if (k === "padding") f.padding = num(0.2, 3, 0.8);
     else if (k === "mask") f.mask = num(0.5, 2.5, 1);
@@ -10260,7 +10738,16 @@ async function switchProject(slug) {
     toast("That project is open in another Studio tab. Switch to that tab, or open another project there first.");
     return;
   }
-  await saveNow();
+  // 0.29.3: never leave a project with changes that didn't save
+  const ok = await saveNow();
+  if (!ok && P() && P().slug) {
+    const ans = await confirmBox({ title: "This project's latest changes aren't saved",
+      body: S.conflict ? "Its file was changed somewhere else (another tab, or a render saving it) since this tab last saved, so the save was held back.\n\nSave mine: write this tab's version over it (what's on screen is kept). Stay: don't switch, so you can look first."
+        : "Saving failed (see the message). Save mine tries again; Stay keeps you here.",
+      yes: "Save mine and switch", no: "Stay" });
+    if (!ans) return;
+    if (!(await saveNow(true))) { toast("Still couldn't save, so the project stays open."); return; }
+  }
   try { await loadProject(slug); } catch (e) { toast("Couldn't open that project: " + e.message); }
 }
 
@@ -10922,24 +11409,98 @@ async function openFolder(which) {
   } catch (e) { toast(e.message); }
 }
 
-let toastTimer = null;
-let toastAction = null;
+// 0.31.0: toasts stack (newest in front, the rest tucked behind it; hover the stack to fan
+// them out). Each has its own timer, paused while the pointer is on the stack, and a close button.
+const TOASTS = { list: [], hover: false, max: 4 };
+const TOAST_ICONS = {
+  ok: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>',
+  warn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>',
+  info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>',
+};
+function toastKind(msg) {
+  const m = String(msg || "");
+  if (/\b(couldn'?t|can'?t|cannot|failed|error|missing|not found|isn'?t|wasn'?t|doesn'?t|won'?t|stopped|too (short|long|big)|no longer)\b/i.test(m)) return "warn";
+  if (/^(added|saved|done|ready|exported|copied|kept|approved|restored|pinned|moved|cleared|uploaded|renamed|deleted|removed)\b|\b(is ready|are ready|saved|added to the queue)\b/i.test(m)) return "ok";
+  return "info";
+}
 function toast(msg, action) {
-  const t = $("toast");
-  t.textContent = msg;
-  toastAction = null;
+  const box = $("toast");
+  if (!box) return;
+  const text = String(msg ?? "");
+  const top = TOASTS.list[TOASTS.list.length - 1];
+  if (top && top.text === text && !action && !top.action) { toastArm(top); return; }   // the same again: keep the one shown
+  const el = document.createElement("div");
+  const kind = toastKind(text);
+  el.className = "toast-item t-" + kind;
+  el.setAttribute("role", kind === "warn" ? "alert" : "status");
+  el.innerHTML = `<span class="toast-ico" aria-hidden="true">${TOAST_ICONS[kind]}</span><span class="toast-msg"></span>` +
+    `<button class="toast-x" type="button" aria-label="Close">${CROSS}</button>`;
+  el.querySelector(".toast-msg").textContent = text;
+  const t = { el, text, action: action || null, timer: null, ms: action ? 10000 : 6000 };
   if (action) {
     const b = document.createElement("button");
     b.className = "toast-act";
+    b.type = "button";
     b.textContent = action.label;
-    b.addEventListener("click", () => { t.hidden = true; action.fn(); });
-    t.appendChild(b);
-    toastAction = action;
+    b.addEventListener("click", () => { toastClose(t); action.fn(); });
+    el.querySelector(".toast-msg").after(b);
   }
-  t.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, action ? 10000 : 6000);
+  el.querySelector(".toast-x").addEventListener("click", () => toastClose(t));
+  TOASTS.list.push(t);
+  while (TOASTS.list.length > TOASTS.max) toastClose(TOASTS.list[0], true);
+  box.appendChild(el);
+  box.hidden = false;
+  toastArm(t);
+  toastLayout();
 }
+function toastArm(t) {
+  clearTimeout(t.timer);
+  t.timer = TOASTS.hover ? null : setTimeout(() => toastClose(t), t.ms);
+}
+function toastClose(t, now = false) {
+  const i = TOASTS.list.indexOf(t);
+  if (i < 0) return;
+  TOASTS.list.splice(i, 1);
+  clearTimeout(t.timer);
+  if (now || matchMedia("(prefers-reduced-motion: reduce)").matches) t.el.remove();
+  else { t.el.classList.add("leaving"); setTimeout(() => t.el.remove(), 160); }
+  if (!TOASTS.list.length) { TOASTS.hover = false; const box = $("toast"); if (box) box.classList.remove("open"); }
+  toastLayout();
+}
+/** Newest in front at the bottom; older ones peek out above it, or fan out on hover. */
+function toastLayout() {
+  const box = $("toast");
+  if (!box) return;
+  const L = TOASTS.list, n = L.length;
+  let y = 0;
+  for (let k = n - 1; k >= 0; k--) {
+    const d = n - 1 - k, el = L[k].el;
+    el.style.zIndex = String(100 - d);
+    if (TOASTS.hover) {
+      el.style.transform = `translateY(${-y}px)`;
+      el.style.opacity = "1";
+      y += el.offsetHeight + 8;
+    } else {
+      el.style.transform = `translateY(${-d * 10}px) scale(${1 - d * 0.05})`;
+      el.style.opacity = d > 2 ? "0" : "1";
+    }
+    el.classList.toggle("behind", !TOASTS.hover && d > 0);
+  }
+  box.style.height = n ? (TOASTS.hover ? Math.max(0, y - 8) : (L[n - 1].el.offsetHeight + Math.min(n - 1, 2) * 10)) + "px" : "0px";
+}
+function toastHover(on) {
+  if (TOASTS.hover === on) return;
+  TOASTS.hover = on;
+  $("toast").classList.toggle("open", on);
+  for (const t of TOASTS.list) { if (on) { clearTimeout(t.timer); t.timer = null; } else toastArm(t); }
+  toastLayout();
+}
+document.addEventListener("DOMContentLoaded", () => {
+  const box = $("toast");
+  if (!box) return;
+  box.addEventListener("mouseenter", () => toastHover(true));
+  box.addEventListener("mouseleave", () => toastHover(false));
+});
 
 function showModal(title, text, html) {
   $("modal-title").textContent = title;
@@ -12148,7 +12709,11 @@ function cycleJoin(s) {
   }
   const wasJ = chipJoin(s), was = chipName(s, wasJ);
   const nextJ = order[(order.indexOf(wasJ) + 1) % order.length];
-  s.join = nextJ === "from" || nextJ === "bridgeIn" ? "bridge" : nextJ === "lead" ? "cut" : nextJ === "cutaway" || nextJ === "alt" ? "context" : nextJ;   // 0.17.14: "from" is Continuous with a free end
+  s.join = nextJ === "from" || nextJ === "bridgeIn" ? "bridge" : nextJ === "lead" || nextJ === "loop" ? "cut" : nextJ === "cutaway" || nextJ === "alt" ? "context" : nextJ;   // 0.17.14: "from" is Continuous with a free end
+  // 0.30.0: Loop opens on the take the Shot has now (none: a first render of its own)
+  s.loop = nextJ === "loop";
+  s.loop_src = s.loop && isRendered(s) && s.take ? s.take : "";
+  if (s.loop && loopTarget(s)) s.join = chipNear(s).prev ? "bridge" : "cut";   // 0.30.1: loops back to another Shot
   s.cutaway = nextJ === "cutaway";                    // 0.17.26
   s.alt = nextJ === "alt";                            // 0.24.0
   s.free_end = nextJ === "from";
@@ -12265,13 +12830,15 @@ function takeNav(s) {
   if (!s || !s.take) return "";
   const list = S.takes[s.id];
   if (!list) { fetchTakes(s.id); return ""; }
-  if (list.length < 2) return "";
+  const back = s.status === "queued" && list.some((t) => t.name === s.take)
+    ? `<button class="ghost sm" data-action="use-take" data-shot="${esc(s.id)}" data-name="${esc(s.take)}" title="Keep the take it had (made with the references as they were then) instead of rendering it again">↺ Keep its take</button>` : "";
+  if (list.length < 2) return back;
   const i = list.findIndex((t) => t.name === s.take);
   const off = takesLocked(s);
   return `<span class="take-nav" data-shot="${esc(s.id)}">
     <button class="icon" data-action="take-step" data-dir="-1" aria-label="Previous take"${i <= 0 || off ? " disabled" : ""}>◀</button>
     <button class="take-label" data-action="takes" title="All takes of ${esc(titleOf(s))}">Take ${i + 1} of ${list.length}</button>
-    <button class="icon" data-action="take-step" data-dir="1" aria-label="Next take"${i < 0 || i >= list.length - 1 || off ? " disabled" : ""}>▶</button></span>`;
+    <button class="icon" data-action="take-step" data-dir="1" aria-label="Next take"${i < 0 || i >= list.length - 1 || off ? " disabled" : ""}>▶</button></span>${back}`;
 }
 
 function stepTake(s, dir) {
@@ -12583,6 +13150,62 @@ async function afterRestart() {
 // ---------------------------------------------------------------------------
 // Start
 // ---------------------------------------------------------------------------
+
+// 0.31.4: typing survives a redraw. When something redraws the panel you're typing in (a render
+// finishing, the queue moving on), the box you were in gets the caret back where it was, with its
+// selection and scroll, without the page jumping.
+const TEXT_FIELD = 'textarea, input:not([type]), input[type=text], input[type=number], input[type=search]';
+function typingField() {
+  const el = document.activeElement;
+  return el && el !== document.body && el.matches && el.matches(TEXT_FIELD) && !el.readOnly && !el.disabled ? el : null;
+}
+/** The Shot whose box has the caret, or null. */
+function typingShot() {
+  const el = typingField(), card = el && el.closest("[data-shot]");
+  return card ? card.getAttribute("data-shot") : null;
+}
+function fieldKey(el) {
+  if (!el) return null;
+  let sel = el.tagName.toLowerCase();
+  if (el.id) sel = "#" + CSS.escape(el.id);
+  else {
+    const attrs = [...el.attributes].filter((a) => a.name.startsWith("data-") || a.name === "name");
+    if (!attrs.length) return null;
+    sel += attrs.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("");
+  }
+  const host = !el.id && el.parentElement && el.parentElement.closest("[data-shot], [data-id], [data-cast], [data-video], [data-voice]");
+  let hostSel = "";
+  if (host) {
+    const a = ["data-shot", "data-id", "data-cast", "data-video", "data-voice"].find((n) => host.hasAttribute(n));
+    hostSel = `[${a}="${CSS.escape(host.getAttribute(a))}"]`;
+  }
+  let start = null, end = null, dir = "none";
+  try { start = el.selectionStart; end = el.selectionEnd; dir = el.selectionDirection || "none"; } catch (e) { /* number inputs */ }
+  return { el, sel, hostSel, start, end, dir, top: el.scrollTop, left: el.scrollLeft };
+}
+function fieldBack(k) {
+  if (!k || (k.el.isConnected && document.activeElement === k.el)) return;
+  if (document.activeElement && document.activeElement !== document.body && document.activeElement !== k.el) return;   // you moved on
+  const roots = k.hostSel ? [...document.querySelectorAll(k.hostSel)] : [document];
+  let el = null;
+  for (const r of roots) { el = r.matches && r.matches(k.sel) ? r : r.querySelector(k.sel); if (el) break; }
+  if (!el || el.disabled || el.readOnly || el.offsetParent === null) return;
+  el.focus({ preventScroll: true });
+  if (k.start !== null) try { el.setSelectionRange(k.start, k.end, k.dir); } catch (e) { /* not a text field */ }
+  el.scrollTop = k.top; el.scrollLeft = k.left;
+}
+let typingDepth = 0;
+for (const name of ["render", "renderShots", "renderDecision", "renderViewer", "renderSettings", "renderAdvanced",
+  "renderPlan", "renderCast", "renderStyle", "renderAudio", "renderHeader", "renderImages", "renderOutputs", "loadVideo"]) {
+  const f = window[name];
+  if (typeof f !== "function") continue;
+  window[name] = function (...args) {
+    if (typingDepth) return f.apply(this, args);
+    const k = fieldKey(typingField());
+    typingDepth++;
+    try { return f.apply(this, args); } finally { typingDepth--; if (k) fieldBack(k); }
+  };
+}
 
 // While a queue job's project is swapped in, nothing of it is drawn and no
 // message pops up: the open project stays on screen as it was.

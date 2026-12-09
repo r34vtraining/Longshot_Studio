@@ -5,13 +5,7 @@ ComfyUI at `/longshot`. Build a film from short Shots, review and approve each o
 Studio stitches them into one continuous take or a cut sequence. Approved work is never
 thrown away.
 
-<img width="1660" height="1336" alt="image" src="https://github.com/user-attachments/assets/d59db782-36b3-4adc-b23f-f0abbb4125d1" />
-
-**Video UI**
-
-<img width="3402" height="1332" alt="image" src="https://github.com/user-attachments/assets/466e77fe-7f4f-4543-afa0-e803ddfb6338" />
-
-**Image UI**
+<img width="2166" height="1493" alt="H3 Long Shot Studio" src="https://github.com/user-attachments/assets/543bc5fd-05bf-45dd-9557-f36327e8c935" />
 
 ## Features
 
@@ -19,7 +13,7 @@ thrown away.
 - Reference-to-video like the ComfyUI MiniMax H3 workflow: picture references for
   characters, outfits and places, plus audio references for character voices.
 - Join each Shot to its neighbours with **Continuous**, **Bridge**, **Lead in**, **Context**,
-  **180°**, **Cutaway** or **Cut** (see [The join chip](#the-join-chip)).
+  **180°**, **Cutaway**, **Loop** or **Cut** (see [The join chip](#the-join-chip)).
 - Frame anchors: first or last-frame images at any join.
 - **Render all** renders every Shot in order as one flowing chain. Multi-take with seed
   control, a render queue across projects, and an automatic retry when ComfyUI runs out of memory.
@@ -33,7 +27,7 @@ thrown away.
 - Take history for every Shot. Nothing samples again unless it has to.
 
 **Deliver**
-- Export approved clips, plain or upscaled with RTX Super Resolution.
+- Export approved clips, plain or upscaled with RTX Super Resolution or RelayVSR.
 - Output the final film at native size, or upscaled in chunks with flat RAM, with an optional ProRes 422 HQ master.
 - Export or import a whole project as one .zip.
 - **Face refine**: small faces redrawn by H3 as steady close-ups, Shot by Shot, compared A/B.
@@ -47,7 +41,42 @@ thrown away.
 - An **Outputs** drawer on both sides: browse the project's output folder and drag any
   picture into the references.
 
-## What's new since 0.28.8
+## Major updates since 0.28.8
+
+- **Loop chip** (needs H3 Long Shot 1.12.0): a Shot that opens and ends on the same frames, so it
+  plays round seamlessly. It loops on the take it had when Loop was chosen; with none, it renders
+  once for its opening, then again as the loop. **Loops to** (needs Long Shot 1.12.1) picks another
+  Shot instead: the Shot ends on that Shot's opening frames, a Bridge back into it (Shot 2 looping
+  to Shot 1 plays 1 > 2 > 1).
+- **Restore all** puts back the whole setup a take was made with: its Cast & Scenes cards (on/off,
+  order, every field), Style & Sound, the render settings (model, steps, sampler, LoRAs, Turbo,
+  context and handoff settings) and the Shot's prompt and seed.
+- **Retention on the cards.** Each picture and video card in Cast & Scenes has a Retention setting
+  (fully_preserved, partially_preserved, attribute_transfer, weak_reference). Every Shot gets a
+  retention line for each card it names, written the way the official r2v guide does.
+- **Queued renders keep their references.** A render takes the cards switched on when you press it,
+  not when its turn comes, so you can set up the next scene's references and queue it while the
+  first still waits.
+- **Colour lock on Context, 180° and Cutaway Shots** (needs H3 Long Shot 1.11.0): a new angle is
+  pulled toward the colour and brightness of the Shot its frame comes from.
+- **Adjustable context frame** (Settings → Context frame): the Small + soft frame's size, blur and
+  retention marker can be set, so the frame pulls on the Shot as much or as little as you want.
+- **Voice reference checks**: a Shot that says there's no dialogue while a voice reference is on,
+  or has spoken lines while every voice is off, is flagged and asks before it renders, with
+  **Render without voices** for that render.
+- **Face refine: a gradual size limit** (needs H3 Long Shot 1.13.0): instead of a hard cut, the
+  redraw fades out as a face nears the size limit (**Fade**, default 40%), so faces that grow or
+  shrink ease in and out of the fix. The limit follows the render size. The Cast picture can now be
+  the face's identity with the fl2va model too.
+- **Stable Shot numbers and safer exports.** A Shot keeps its number while Shots before it are
+  bypassed (numbers move only when a Shot is removed), and exporting keeps the clips of bypassed
+  Shots in Approved_Clips. Exports check first that no clip they must change is open in another
+  program (Premiere), and stop with nothing changed if one is.
+- **Safer saving.** Saves never overlap, switching projects never drops unsaved changes, and every
+  project keeps a backup at most every 5 minutes in
+  `user/default/longshot-studio/projects/_backups/<project>/` (the last 48).
+
+## Earlier updates (0.26.1 – 0.28.8)
 
 - **Handoff care for long Continuous chains** (needs H3 Long Shot 1.10.1). Two ticks on each
   Continuous Shot, both off by default, for static Shots where colour, brightness and grain build
@@ -66,9 +95,22 @@ thrown away.
   prompt or references.
 - **Notes**: adding one opens its Shot's card; **📝 n open** steps through every open note.
 - Smaller things: a big **▶ Render** above Image settings, clickable Picture cards, a tidier Shot
-  card, a shorter Advanced panel.
-- Fixed: exporting a refined face clip failed (needs H3 Long Shot 1.9.1 or later).
-- **Added RelayVSR Upscale next to export clip button**
+  card (Seconds and Seed; the join's options; edit and takes; add Shots), a shorter Advanced panel.
+- **RelayVSR** tick next to RTX for Export approved clips (ComfyUI 0.45.0+): sharper than RTX,
+  about 3× slower. Needs `relayvsr_x2_lightx2v_int8_convrot.safetensors` (models/diffusion_models)
+  and `relayvsr_flash_vae_x2_fp32.safetensors` (models/vae) from
+  [Comfy-Org/RelayVSR](https://huggingface.co/Comfy-Org/RelayVSR). **Detail** next to it (default 0.4) sets how much RelayVSR
+  adds; higher is sharper but pulses at every keyframe. Upscaled exports go in their own
+  folders, so both are kept (RTX's scale, up to 4×, and quality sit next to its tick; the RTX
+  preview switch in Settings is gone): `Approved_Clips/RTX/<clip>-RTX.mp4` and `Approved_Clips/VSR/<clip>-VSR.mp4`.
+- **Voice description** on voice cards (e.g. `(s4) refined upper-class British voice`): added to
+  each linked picture's description only while the voice is on, so switching the voice off also
+  removes the line (no gibberish on Shots without dialogue).
+- Upscaled exports finish each clip as soon as it's done (sound added, named, into its folder), so
+  the folder fills up during the run and a stopped export keeps the clips it finished. RelayVSR
+  exports run one clip per ComfyUI run, and **Free RAM every N clips** (default 4) has ComfyUI
+  drop its cache now and then, so system RAM doesn't fill up. An export in parts shows as one row in
+  the Queue ("clip 4 of 27"); its Stop or ✕ covers the rest.
 
 ## Requirements
 
@@ -153,6 +195,7 @@ choices; which ones it offers depends on what's rendered next to it.
 | **180°** | Shot / reverse shot: like Context, with the frame from 2 Shots back. |
 | **Cutaway** | B-roll: like Context, and the Shot after it continues from the Shot before the cutaway. |
 | **Cut** | A fresh shot from the references. |
+| **Loop** | Ends on its own opening frames (plays round seamlessly), or on another Shot's (Loops to): a Bridge back into it. |
 
 - **Render all** follows the chips: Continuous chains from the Shot before; Context, 180° and
   Cutaway split the run and wait for the Shot they take their frame from; Cut starts fresh.

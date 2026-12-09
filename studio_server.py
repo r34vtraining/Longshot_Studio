@@ -587,6 +587,15 @@ def apply_model_folders():
     return saved
 
 
+def _soft_num(project, key, default, lo, hi):
+    """0.28.13: the project's Small + soft size (share of the width) or blur."""
+    try:
+        v = float((project.get("settings") or {}).get(key, default))
+    except (TypeError, ValueError):
+        v = default
+    return min(hi, max(lo, v))
+
+
 def image_with_dims(item):
     """0.20.0: the picture being edited gets its width and height (PIL), so the canvas can
     follow its shape at the Picture's megapixels."""
@@ -1580,7 +1589,9 @@ def register(routes=None):
             except (TypeError, ValueError):
                 back = 0
             info = pj.context_frame(folder_paths.get_output_directory(), folder_paths.get_input_directory(),
-                                    slug, prev, ffmpeg=ffmpeg, back=back, soft=mode != "full")
+                                    slug, prev, ffmpeg=ffmpeg, back=back, soft=mode != "full",
+                                    soft_size=_soft_num(project, "context_soft_size", 0.5, 0.1, 1.0),
+                                    soft_blur=_soft_num(project, "context_soft_blur", 5.0, 0.0, 40.0))
             if info:
                 sh["context_image"] = info
             elif not dry_run:
@@ -2101,7 +2112,7 @@ def register(routes=None):
             if mode == "copy":
                 song = body.get("song") if isinstance(body.get("song"), dict) else None
                 names = await asyncio.get_running_loop().run_in_executor(
-                    None, lambda: pj.copy_approved(out_dir, slug, body.get("items"), ffmpeg=_ffmpeg_path(),
+                    None, lambda: pj.copy_approved(out_dir, slug, body.get("items"), ffmpeg=_ffmpeg_path(), hold=body.get("hold"),
                                                    input_dir=folder_paths.get_input_directory(), song=song))
             elif mode == "mux":
                 ffmpeg = _ffmpeg_path()
@@ -2113,7 +2124,7 @@ def register(routes=None):
                                                   cleanup=body.get("cleanup") is not False))
             elif mode == "keep":
                 res = await asyncio.get_running_loop().run_in_executor(
-                    None, lambda: pj.keep_upscaled(out_dir, slug, body.get("items"), str(body.get("sig") or ""),
+                    None, lambda: pj.keep_upscaled(out_dir, slug, body.get("items"), str(body.get("sig") or ""), hold=body.get("hold"),
                                                    prores=bool(body.get("prores")), ffmpeg=_ffmpeg_path(),
                                                    input_dir=folder_paths.get_input_directory(),
                                                    song=body.get("song") if isinstance(body.get("song"), dict) else None,
