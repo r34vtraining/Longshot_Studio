@@ -42,6 +42,13 @@ thrown away.
 - An **Outputs** drawer on both sides: browse the project's output folder and drag any
   picture into the references.
 
+
+## Major updates since 0.33.0
+
+- Add Ideogram 4.6!
+- Added upscale only tab
+- overall better UI and stability
+
 ## Major updates since 0.28.8
 
 - **Loop chip** (needs H3 Long Shot 1.12.0): a Shot that opens and ends on the same frames, so it
@@ -76,42 +83,6 @@ thrown away.
 - **Safer saving.** Saves never overlap, switching projects never drops unsaved changes, and every
   project keeps a backup at most every 5 minutes in
   `user/default/longshot-studio/projects/_backups/<project>/` (the last 48).
-
-## Earlier updates (0.26.1 – 0.28.8)
-
-- **Handoff care for long Continuous chains** (needs H3 Long Shot 1.10.1). Two ticks on each
-  Continuous Shot, both off by default, for static Shots where colour, brightness and grain build
-  up from piece to piece:
-  - **Colour lock** eases the Shot back to the colour and brightness at the start of its chain
-    (no cost). **Let colour change** marks a Shot where the light is meant to change.
-  - **Refresh handoff** redraws the frames it's pinned to before pinning them, cleaning the grain
-    (about a minute extra per Shot). Strengths are in Advanced.
-- **⇄ 180° chip** for shot / reverse-shot conversations: like Context, with the frame from 2 Shots
-  back. **Frame from** on any Context, 180° or Cutaway Shot picks the Shot by hand.
-- **Region edit** on the Images side: draw boxes on the picture being edited, give each its own
-  edit; only the boxes change (**Paste back**, or **Zoom in** for small details).
-- **Take prompts**: every take records its prompt. **↺ Take's prompt** and the Takes list put an
-  earlier prompt back.
-- **📌 Keep seed** on Shots and Picture cards: re-render with the same seed after changing the
-  prompt or references.
-- **Notes**: adding one opens its Shot's card; **📝 n open** steps through every open note.
-- Smaller things: a big **▶ Render** above Image settings, clickable Picture cards, a tidier Shot
-  card (Seconds and Seed; the join's options; edit and takes; add Shots), a shorter Advanced panel.
-- **RelayVSR** tick next to RTX for Export approved clips (ComfyUI 0.45.0+): sharper than RTX,
-  about 3× slower. Needs `relayvsr_x2_lightx2v_int8_convrot.safetensors` (models/diffusion_models)
-  and `relayvsr_flash_vae_x2_fp32.safetensors` (models/vae) from
-  [Comfy-Org/RelayVSR](https://huggingface.co/Comfy-Org/RelayVSR). **Detail** next to it (default 0.4) sets how much RelayVSR
-  adds; higher is sharper but pulses at every keyframe. Upscaled exports go in their own
-  folders, so both are kept (RTX's scale, up to 4×, and quality sit next to its tick; the RTX
-  preview switch in Settings is gone): `Approved_Clips/RTX/<clip>-RTX.mp4` and `Approved_Clips/VSR/<clip>-VSR.mp4`.
-- **Voice description** on voice cards (e.g. `(s4) refined upper-class British voice`): added to
-  each linked picture's description only while the voice is on, so switching the voice off also
-  removes the line (no gibberish on Shots without dialogue).
-- Upscaled exports finish each clip as soon as it's done (sound added, named, into its folder), so
-  the folder fills up during the run and a stopped export keeps the clips it finished. RelayVSR
-  exports run one clip per ComfyUI run, and **Free RAM every N clips** (default 4) has ComfyUI
-  drop its cache now and then, so system RAM doesn't fill up. An export in parts shows as one row in
-  the Queue ("clip 4 of 27"); its Stop or ✕ covers the rest.
 
 ## Requirements
 
