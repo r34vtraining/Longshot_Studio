@@ -5,7 +5,8 @@ ComfyUI at `/longshot`. Build a film from short Shots, review and approve each o
 Studio stitches them into one continuous take or a cut sequence. Approved work is never
 thrown away.
 
-<img width="1442" height="1391" alt="image" src="https://github.com/user-attachments/assets/9050a498-66fb-40b7-8a52-f903096b8bed" />
+<img width="1686" height="1360" alt="image" src="https://github.com/user-attachments/assets/ed5eae86-c401-466b-ae35-ef44a0c481f3" />
+
 
 ## Features
 
