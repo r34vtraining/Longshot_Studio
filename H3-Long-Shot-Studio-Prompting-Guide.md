@@ -182,6 +182,36 @@ Use this default Style Line for each shot, replacing the placeholders with the e
 Cinematic photoreal, shallow depth of field, (time of day), (lighting description). Restrained contrast, natural skin tones, subdued colors.
 ~~~
 
+## Character relative size
+
+Added December 8, 2026. MiniMax's official prompt guides say nothing about character height or relative size. The method below follows a third-party note on character scale (CompareHeights, "MiniMax H3 for Character Scale and Previsualization") and has not yet been tested in this production.
+
+**Why scale drifts:** H3 infers each character's size frame by frame. Depth, camera movement, pose and occlusion all change apparent size, so a tall character stepping toward the camera while a short one moves away can appear to swap heights. Repeating "keep the same size" in the prompt does little; give H3 visual evidence and let the reference carry the scale.
+
+### 1. A height reference card (silhouette)
+
+Add one picture card in Cast & Scenes that shows only the characters' relative height.
+
+- Both figures full body, side by side, standing on one shared baseline, neutral pose.
+- **Silhouettes, not a full-colour picture.** The character cards already carry faces and outfits; a full-colour group picture competes with them and can leak its own pose, lighting, background or an extra copy of a character into the Shot. Solid shapes also survive the heavy downscaling references get, where faces do not.
+- Plain light background with **dark grey** figures (not pure black), so the shapes are less likely to appear as shadow figures in the video.
+- Describe the card as a height chart, for example: `height comparison: <Darry> (left) is a head taller than <Draconia> (right)`.
+- Set its Retention to **attribute_transfer**: the proportions carry over, the picture itself is not copied.
+
+**Fallback:** if the silhouettes show up in renders as shadow figures, or H3 ignores them, switch to a full-colour picture of the characters together on a plain background, matching their character cards, with Retention **weak_reference**. Test either version on one two-shot against the same seed without the card before using it across a project.
+
+### 2. State the difference on the character cards
+
+Write the height relationship into each character's card description, as a relationship rather than a measurement, for example "a head taller than `<Draconia>`". This keeps identity on the card (where it reaches every Shot that names the character), consistent with the voice-card and wardrobe rules above.
+
+### 3. Show height inside the crop
+
+In close-ups and two-shots, express height through what is visible rather than stating it: eyelines and head angles such as "she looks up at him" or "he tilts his head down toward her". This follows the **only prompt what is in the shot** rule; do not describe full bodies or footing outside the crop just to show height.
+
+### 4. Hold camera distance in two-shots
+
+When both characters share the frame and their height matters, place them at the same distance from the camera ("both at the same distance from the camera", "standing side by side") to avoid depth changing their apparent size.
+
 ## H3 Long Shot Studio: choosing a Shot's join chip
 
 These workflow definitions were supplied by the user. Use them when choosing the actual Studio chip. They supersede the older four-type shortcuts in historical scripts.

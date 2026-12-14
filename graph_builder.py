@@ -659,6 +659,19 @@ def _codec(fmt):
     return "h264_nvenc" if fmt == NVENC else "libx264"
 
 
+NVENC_MAX_SIDE = 4096       # 0.38.3: h264_nvenc can't open past 4096 px a side; libx264 goes to 8192
+
+
+def _codec_for(fmt, width=0, height=0, factor=1.0):
+    """h264_nvenc when it can take the output size, else libx264. Unknown size: by the factor (x3 and up
+    takes H3's own sizes past 4096)."""
+    if fmt != NVENC:
+        return "libx264"
+    if width and height:
+        return "h264_nvenc" if max(width, height) * factor <= NVENC_MAX_SIDE else "libx264"
+    return "h264_nvenc" if factor < 3 else "libx264"
+
+
 def _clip_save(g, n, project, images, audio, fmt, name):
     """One take's own clip, through Long Shot's Save Video (0.8.7, was Video Combine)."""
     return g.add(f"clipsave{n}", "MiniMaxH3SaveVideo", f"Clip {name}", images=images, audio=audio,
@@ -859,6 +872,16 @@ def build_stems(project: dict, stems: dict, env: Env | None = None) -> Build:
 # Flash decoder for the rest, as Comfy's "RelayVSR video x2 upscale" template wires it.
 RELAY_MODEL = "relayvsr_x2_lightx2v_int8_convrot.safetensors"
 RELAY_VAE = "relayvsr_flash_vae_x2_fp32.safetensors"
+# 0.37.2: the x4 pair (the Upscale tab switches to it on its own), and both pairs' downloads
+RELAY4_MODEL = "relayvsr_x4_int8_convrot.safetensors"
+RELAY4_VAE = "relayvsr_flash_vae_x4_fp32.safetensors"
+_RELAY_HF = "https://huggingface.co/Comfy-Org/RelayVSR/resolve/main/"
+RELAY_FILES = {
+    "relay2_model": {"name": RELAY_MODEL, "folder": "diffusion_models", "size": "about 5 GB", "url": _RELAY_HF + "diffusion_models/" + RELAY_MODEL},
+    "relay2_vae": {"name": RELAY_VAE, "folder": "vae", "size": "", "url": _RELAY_HF + "vae/" + RELAY_VAE},
+    "relay4_model": {"name": RELAY4_MODEL, "folder": "diffusion_models", "size": "5.16 GB", "url": _RELAY_HF + "diffusion_models/" + RELAY4_MODEL},
+    "relay4_vae": {"name": RELAY4_VAE, "folder": "vae", "size": "", "url": _RELAY_HF + "vae/" + RELAY4_VAE},
+}
 RELAY_NODES = ["UNETLoader", "VAELoader", "RelayVSRConditioning", "KSampler", "VSRDecode", "MiniMaxH3FrameRange"]
 
 
@@ -866,6 +889,8 @@ def _relay_up(g, images, s, tag):
     """images upscaled by RelayVSR (2x or 4x, from the files). The loaders are shared."""
     model = str(s.get("relay_model") or RELAY_MODEL)
     vae = str(s.get("relay_vae") or RELAY_VAE)
+    if str(s.get("relay_scale") or "2") == "4":     # 0.37.3: x4 picks its own pair
+        model, vae = RELAY4_MODEL, RELAY4_VAE
     unet = ["relay_unet", 0] if "relay_unet" in g.nodes else \
         g.add("relay_unet", "UNETLoader", "RelayVSR model", unet_name=model, weight_dtype="default")
     rvae = ["relay_vae", 0] if "relay_vae" in g.nodes else g.add("relay_vae", "VAELoader", "RelayVSR Flash VAE", vae_name=vae)
@@ -966,7 +991,7 @@ def build_clip_export(project: dict, items: list, env: Env | None = None) -> Bui
             start, length = 0, 10_000_000
         g.add(f"up{n}", "MiniMaxH3UpscaleChunk", f"Upscale clip {n}", images=images, start=start,
               length=length, scale=scale, quality=quality, filename_prefix=f"{work}/c{n:03d}",
-              codec="h264_nvenc" if fmt == NVENC else "libx264",
+              codec=_codec_for(fmt, factor=(4.0 if str(s.get("relay_scale") or "2") == "4" else 2.0) if relay else float(scale)),
               master_prefix=f"{work}/c{n:03d}_master" if s.get("prores_master") else "", frame_rate=float(FPS))
         g.add(f"wav{n}", "MiniMaxH3SaveAudio", f"Sound of clip {n}", audio=audio,
               filename_prefix=f"{work}/c{n:03d}_audio")
@@ -2327,6 +2352,22 @@ def _picture_path(ref: dict, what: str) -> str:
         raise BuildError(f"{what}: {err}") from None
 
 
+# 0.36.0: the Images side's own LoRAs, per engine (settings.image.loras = {h3image: [...], ideogram: [...]});
+# the Video model engine keeps using the Video side's LoRAs
+IMAGE_LORA_SLOTS = 3
+
+
+def _image_loras(g, model, im: dict, engine: str):
+    for n, lora in enumerate(((im.get("loras") or {}).get(engine) or [])[:IMAGE_LORA_SLOTS], 1):
+        if not isinstance(lora, dict) or not lora.get("on"):
+            continue
+        if not lora.get("name"):
+            raise BuildError(f"Image LoRA {n} is switched on but has no file chosen.")
+        model = g.add(f"img_lora{n}", "LoraLoaderModelOnly", f"Image LoRA {n}", model=model, lora_name=lora["name"],
+                      strength_model=_num(lora.get("strength", 1.0), f"Image LoRA {n} strength", -100, 100))
+    return model
+
+
 def build_image(project: dict, item: dict, env: Env | None = None) -> Build:
     """item: {text, expand, edit: {image, subfolder, type, width?, height?} | null,
     refs: [{image, subfolder, type, label}], megapixels, aspect, seed, steps, name}."""
@@ -2371,6 +2412,7 @@ def build_image(project: dict, item: dict, env: Env | None = None) -> Build:
 
     g = _Graph()
     model = g.add("img_model", "UNETLoader", "Image model", unet_name=im["model"], weight_dtype="default")
+    model = _image_loras(g, model, im, "h3image")
     clip = g.add("img_clip", "CLIPLoader", "Text encoder", clip_name=s["clip"], type="minimax", device="default")
     vae = g.add("img_vae", "VAELoader", "Image VAE", vae_name=im["vae"])
     loaders = {}
@@ -2430,6 +2472,167 @@ def build_image(project: dict, item: dict, env: Env | None = None) -> Build:
     nodes = {"sampler": "sampler", "save": "save", "longshot": "sampler", "combine": "decode", "cond": "cond"}
     if expand:
         nodes["expand"] = "pe_text"
+    return Build(prompt=g.nodes, width=width, height=height, chain=[], nodes=nodes,
+                 filename_prefix=prefix, video_format="", warnings=warnings)
+
+
+# ---------------------------------------------------------------------------
+# 0.34.0: Images with Ideogram 4.6 dev (ComfyUI core: Ideogram 4 Scheduler, Ideogram 4.6 Magic
+# Prompt, Ideogram 4.6 Snapback). Text to image, or an edit: the picture being edited is the first
+# reference, the References follow (ReferenceLatent chain, FLUX.2 VAE latents).
+#
+#     UNETLoader (ideogram_4.6) + CLIPLoader (qwen3vl_8b, ideogram4) + VAELoader (flux2-vae)
+#     [LoraLoader (magic prompt LoRA on the text encoder) -> Ideogram 4.6 Magic Prompt -> caption]
+#     CLIPTextEncode (caption, the encoder without the LoRA) -> ReferenceLatent x N (VAEEncode)
+#     EmptyFlux2LatentImage, Ideogram 4 Scheduler (12 steps, mu 1.25, std 2.25, alpha 0.25)
+#     RandomNoise / BasicGuider (no CFG) / KSamplerSelect -> SamplerCustomAdvanced -> VAEDecode
+#     [Ideogram 4.6 Snapback: an edit keeps the pixels it didn't change] -> SaveImage
+# ---------------------------------------------------------------------------
+
+IDEO_MEGAPIXELS = [1, 2, 4, 8, 12, 16]             # up to 4096 x 4096 in all
+IDEO_DEFAULTS = {"ideo_model": "", "ideo_clip": "", "ideo_lora": "", "ideo_vae": "", "ideo_mp": 4,
+                 "ideo_steps": 12, "ideo_sampler": "euler", "ideo_mu": 1.25, "ideo_std": 2.25, "ideo_alpha": 0.25,
+                 "ideo_snapback": True, "ideo_ref_mp": 1.0}
+# 0.35.1: Snapback and Set Reference Multi Latent came with ComfyUI's Ideogram 4.6 support (v0.48.0); a ComfyUI
+# with only Ideogram 4 (Scheduler) loads the 4.6 file as Ideogram 4, which ignores the references
+IDEO_NODES = ("Ideogram4Scheduler", "Ideogram46Snapback", "ReferenceMultiLatent", "EmptyFlux2LatentImage", "SamplerCustomAdvanced")
+IDEO_REF_TOKENS = 20480                            # the model's reference budget: one token per 32 x 32 px
+_IDEO = "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy/resolve/main/"
+IMAGE_FILES.update({
+    "ideo_model": {"name": "ideogram_4.6_bf16.safetensors", "folder": "diffusion_models", "size": "18.6 GB",
+                   "url": _IDEO + "diffusion_models/ideogram_4.6_bf16.safetensors", "gated": True},
+    "ideo_clip": {"name": "qwen3vl_8b_bf16.safetensors", "folder": "text_encoders", "size": "about 17 GB",
+                  "url": _IDEO + "text_encoders/qwen3vl_8b_bf16.safetensors", "gated": True},
+    "ideo_lora": {"name": "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors", "folder": "loras", "size": "",
+                  "url": _IDEO + "loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors", "gated": True},
+    "ideo_vae": {"name": "flux2-vae.safetensors", "folder": "vae", "size": "0.3 GB",
+                 "url": _IDEO + "vae/flux2-vae.safetensors", "gated": True},
+})
+IMAGE_FILES.update(RELAY_FILES)                 # 0.37.2: downloadable like the image files
+PACKS.update({
+    "Ideogram4Scheduler": "ComfyUI core with Ideogram 4.6 (update ComfyUI)",
+    "Ideogram46MagicPrompt": "ComfyUI core with Ideogram 4.6 (update ComfyUI)",
+    "Ideogram46Snapback": "ComfyUI core with Ideogram 4.6 (update ComfyUI)",
+    "ReferenceMultiLatent": "ComfyUI core 0.48.0+ (update ComfyUI)",
+    "EmptyFlux2LatentImage": "ComfyUI core (update ComfyUI)",
+})
+
+
+def ideo_settings(project: dict) -> dict:
+    s = project.get("settings") or {}
+    return dict(IDEO_DEFAULTS, **(s.get("image") or {}))
+
+
+def build_ideogram(project: dict, item: dict, env: Env | None = None) -> Build:
+    """item as build_image: {text, expand (Magic Prompt), edit, refs, megapixels, aspect, seed, steps, name}."""
+    env = env or Env()
+    missing = [c for c in IDEO_NODES if not env.has(c)]
+    if missing:
+        raise BuildError("This ComfyUI can't run Ideogram 4.6 (missing " + ", ".join(missing) + "): update ComfyUI to "
+                         "0.48.0 or later, then restart it.")
+    im = ideo_settings(project)
+    item = item or {}
+    for key, label in (("ideo_model", "Ideogram model"), ("ideo_clip", "Ideogram text encoder"), ("ideo_vae", "FLUX.2 VAE")):
+        if not im.get(key):
+            raise BuildError(f"Image settings: choose the {label} file.")
+    text = str(item.get("text") or "").strip()
+    if not text:
+        raise BuildError("The Picture has no prompt.")
+    refs = [r for r in (item.get("refs") or []) if isinstance(r, dict) and (r.get("image") or r.get("filename"))]
+    edit = item.get("edit") if isinstance(item.get("edit"), dict) and (item["edit"].get("image") or item["edit"].get("filename")) else None
+    pictures = ([edit] if edit else []) + refs
+    if len(pictures) > IMAGE_MAX_REFS:
+        raise BuildError(f"At most {IMAGE_MAX_REFS} pictures: the one to edit and {IMAGE_MAX_REFS - 1} references. Bypass some.")
+    magic = bool(item.get("expand"))
+    if magic and not im.get("ideo_lora"):
+        raise BuildError("Magic Prompt needs the magic prompt LoRA file (Image settings).")
+    if magic and not env.has("Ideogram46MagicPrompt"):
+        raise BuildError("Magic Prompt needs ComfyUI with the Ideogram 4.6 Magic Prompt node. Update ComfyUI, then restart it.")
+    snap = bool(edit) and bool(item.get("snapback", im.get("ideo_snapback", True)))
+    if snap and not env.has("Ideogram46Snapback"):
+        snap = False
+    steps = int(_num(item.get("steps", im["ideo_steps"]), "Steps", 1, 200, kind=int))
+    seed = _seed(item.get("seed", 0), "Seed")
+    mp = float(_num(item.get("megapixels", im["ideo_mp"]), "Image size (MP)", 0.25, 16.7))
+    aspect = str(item.get("aspect") or im.get("aspect") or "1:1")
+    if edit and edit.get("width") and edit.get("height"):
+        width, height = image_size(mp, aspect, (edit["width"], edit["height"]))
+    elif edit:
+        raise BuildError("Couldn't read the size of the picture being edited. Choose it again.")
+    else:
+        width, height = image_size(mp, aspect)
+    while width * height > 4096 * 4096:                    # the model's limit
+        width, height = width - 32, max(32, round(height * (width - 32) / width / 32) * 32)
+    for side in (width, height):
+        if side < 256 or side > 8192:
+            raise BuildError(f"Ideogram 4.6 takes sides of 256 to 8192 px; this Picture would be {width} × {height}.")
+    warnings = []
+    # references: the edited picture at the canvas size, the others shared out of what's left of the budget
+    edit_tokens = (width // 32) * (height // 32) if edit else 0
+    left = IDEO_REF_TOKENS - edit_tokens
+    ref_mp = float(_num(im.get("ideo_ref_mp", 1.0), "Reference size (MP)", 0.1, 4))
+    if refs:
+        fit = left * 1024 / len(refs) / 1_000_000
+        if fit < 0.1:
+            raise BuildError("Too many references for an edit this size: lower the Picture's size or bypass some References.")
+        if fit < ref_mp:
+            warnings.append(f"The references are shrunk to {fit:.2f} MP each to fit Ideogram's reference budget.")
+            ref_mp = fit
+
+    g = _Graph()
+    model = g.add("img_model", "UNETLoader", "Ideogram 4.6", unet_name=im["ideo_model"], weight_dtype="default")
+    model = _image_loras(g, model, im, "ideogram")
+    clip = g.add("img_clip", "CLIPLoader", "Text encoder (Qwen3-VL 8B)", clip_name=im["ideo_clip"], type="ideogram4", device="default")
+    vae = g.add("img_vae", "VAELoader", "FLUX.2 VAE", vae_name=im["ideo_vae"])
+    scaled = []
+    for k, ref in enumerate(pictures, 1):
+        is_edit = bool(edit) and k == 1
+        what = "The picture to edit" if is_edit else f"Reference {k - (1 if edit else 0)} ({ref.get('label') or ref.get('image')})"
+        load = g.add(f"pic{k}", "LoadImage", f"<Picture {k}> {ref.get('label') or ref.get('image') or ''}".strip(),
+                     image=_picture_path(ref, what))
+        if is_edit:
+            sc = g.add(f"pic{k}_s", "ImageScale", "At the canvas size", image=load, upscale_method="lanczos",
+                       width=width, height=height, crop="disabled")
+        else:
+            sc = g.add(f"pic{k}_s", "ImageScaleToTotalPixels", f"Reference {k} size", image=load, upscale_method="lanczos",
+                       megapixels=round(ref_mp, 3), resolution_steps=32)
+        scaled.append(sc)
+    caption = text
+    if magic:
+        lora = g.add("mp_lora", "LoraLoader", "Magic prompt LoRA", model=model, clip=clip, lora_name=im["ideo_lora"],
+                     strength_model=0.0, strength_clip=1.0)
+        extra = {f"images.image{k}": v for k, v in enumerate(scaled, 1)}
+        if not pictures:
+            extra["width"] = g.add("mp_w", "PrimitiveInt", "Width", value=width)
+            extra["height"] = g.add("mp_h", "PrimitiveInt", "Height", value=height)
+        caption = g.add("mp", "Ideogram46MagicPrompt", "Ideogram 4.6 Magic Prompt", clip=_out(lora, 1), prompt=text,
+                        seed=seed % (2 ** 32), max_length=8192, temperature=0.7, top_k=20, top_p=0.8, **extra)
+    cond = g.add("cond", "CLIPTextEncode", "Caption", clip=clip, text=caption)
+    # 0.35.1: as ComfyUI's Ideogram 4.6 Image Edit template: Set Reference Multi Latent (VAE connected),
+    # the pictures in order, the picture being edited first; an edit samples on its zeroed latent
+    if scaled:
+        refs_node = g.add("refs", "ReferenceMultiLatent", "Set Reference Multi Latent", positive=cond, vae=vae,
+                          resolution="keep resolution", **{f"images.image{k}": v for k, v in enumerate(scaled)})
+        cond = _out(refs_node, 0)
+    latent = (_out(refs_node, 2) if edit else
+              g.add("latent", "EmptyFlux2LatentImage", "Canvas", width=width, height=height, batch_size=1))
+    sigmas = g.add("sched", "Ideogram4Scheduler", "Ideogram 4 Scheduler", steps=steps, width=width, height=height,
+                   mu=float(im.get("ideo_mu", 1.25)), std=float(im.get("ideo_std", 2.25)), alpha=float(im.get("ideo_alpha", 0.25)))
+    noise = g.add("noise", "RandomNoise", "RandomNoise", noise_seed=seed)
+    guider = g.add("guider", "BasicGuider", "BasicGuider (no CFG)", model=model, conditioning=cond)
+    smp = g.add("smp", "KSamplerSelect", "Sampler", sampler_name=str(im.get("ideo_sampler") or "euler"))
+    sampler = g.add("sampler", "SamplerCustomAdvanced", "Sample", noise=noise, guider=guider, sampler=smp,
+                    sigmas=sigmas, latent_image=latent)
+    images = g.add("decode", "VAEDecode", "VAE Decode", samples=_out(sampler, 0), vae=vae)
+    if snap:
+        images = g.add("snap", "Ideogram46Snapback", "Snapback (keep what the edit didn't change)", image=images,
+                       reference=scaled[0], change_threshold=15.0, blur=8.0, feather=60.0, shade_match=True)
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", str(item.get("name") or "picture")).strip("_")[:60] or "picture"
+    prefix = images_subfolder(project)
+    g.add("save", "SaveImage", f"Save {stem}", images=images, filename_prefix=f"{prefix}/{stem}")
+    nodes = {"sampler": "sampler", "save": "save", "longshot": "sampler", "combine": "decode", "cond": "cond"}
+    if magic:
+        nodes["expand"] = "mp"
     return Build(prompt=g.nodes, width=width, height=height, chain=[], nodes=nodes,
                  filename_prefix=prefix, video_format="", warnings=warnings)
 
@@ -2809,6 +3012,157 @@ def build_regions(project: dict, item: dict, builder, env: Env | None = None, cr
     warnings = [w for w in base.warnings if w not in warnings] + warnings
     return Build(prompt=g.nodes, width=int(dw * scale), height=int(dh * scale), chain=[], nodes=nodes,
                  filename_prefix=base.filename_prefix, video_format="", warnings=warnings)
+
+
+# ---------------------------------------------------------------------------
+# 0.37.0: the Upscale tab: one video (a span of its frames) or one picture from the input folder,
+# with RTX Video Super Resolution (any factor) or RelayVSR (x2)
+UPSCALE_METHODS = ("rtx", "relay", "seedvr", "vfi")
+# 0.38.1: frame interpolation (ComfyUI native RIFE / FILM): more frames, same size and length
+VFI_MODEL = "film_net_fp16.safetensors"
+VFI_NODES = ["FrameInterpolationModelLoader", "FrameInterpolate"]
+IMAGE_FILES_VFI = {"vfi_model": {"name": VFI_MODEL, "folder": "frame_interpolation", "size": "65.7 MB",
+                                 "url": "https://huggingface.co/Comfy-Org/frame_interpolation/resolve/main/frame_interpolation/" + VFI_MODEL}}
+# 0.38.0: SeedVR2, native in ComfyUI (as its "Upscale Video (SeedVR2 3B Int8)" template: resize, pad,
+# encode, one step, decode, align / colour match to the resized input)
+SEEDVR_MODEL = "seedvr2_3b_int8_convrot.safetensors"
+SEEDVR_VAE = "seedvr2_ema_vae_fp16.safetensors"
+SEEDVR_COLORS = ("lab", "wavelet", "adain", "none")
+SEEDVR_NODES = ["UNETLoader", "VAELoader", "ResizeImageMaskNode", "SeedVR2Preprocess", "VAEEncode",
+                "SeedVR2Conditioning", "KSampler", "VAEDecode", "SeedVR2PostProcessing"]
+_SEEDVR_HF = "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/"
+SEEDVR_FILES = {
+    "seedvr_model": {"name": SEEDVR_MODEL, "folder": "diffusion_models", "size": "3.22 GB", "url": _SEEDVR_HF + "diffusion_models/" + SEEDVR_MODEL},
+    "seedvr_vae": {"name": SEEDVR_VAE, "folder": "vae", "size": "478 MB", "url": _SEEDVR_HF + "vae/" + SEEDVR_VAE},
+}
+IMAGE_FILES.update(SEEDVR_FILES)
+IMAGE_FILES.update(IMAGE_FILES_VFI)
+
+
+def _seedvr_up(g, images, sv):
+    """images upscaled by SeedVR2 (one step); sv: {model, vae, scale, color, seed}."""
+    unet = g.add("sv_unet", "UNETLoader", "SeedVR2 model", unet_name=str(sv.get("model") or SEEDVR_MODEL), weight_dtype="default")
+    vae = g.add("sv_vae", "VAELoader", "SeedVR2 VAE", vae_name=str(sv.get("vae") or SEEDVR_VAE))
+    resized = g.add("sv_resize", "ResizeImageMaskNode", "Resize to the target size", input=images,
+                    resize_type="scale by multiplier", **{"resize_type.multiplier": float(sv.get("scale") or 2)},
+                    scale_method="lanczos")
+    padded = g.add("sv_pre", "SeedVR2Preprocess", "SeedVR2 Preprocess", resized_images=resized)
+    lat = g.add("sv_enc", "VAEEncode", "SeedVR2 encode", pixels=padded, vae=vae)
+    cond = g.add("sv_cond", "SeedVR2Conditioning", "SeedVR2 Conditioning", model=unet, vae_conditioning=lat)
+    smp = g.add("sv_ks", "KSampler", "SeedVR2 (one step)", model=unet, positive=_out(cond, 0), negative=_out(cond, 1),
+                latent_image=lat, seed=int(sv.get("seed") or 42), steps=1, cfg=1.0, sampler_name="euler",
+                scheduler="simple", denoise=1.0)
+    dec = g.add("sv_dec", "VAEDecode", "SeedVR2 decode", samples=smp, vae=vae)
+    return g.add("sv_post", "SeedVR2PostProcessing", "SeedVR2 Post-Processing", images=dec,
+                 original_resized_images=resized, color_correction_method=sv.get("color") if sv.get("color") in SEEDVR_COLORS else "lab")
+
+
+def upscale_suffix(method, scale):
+    if method == "vfi":
+        return f"-{int(scale)}xFPS"
+    if method == "seedvr":
+        return f"-SVR{float(scale):g}x"
+    return f"-VSR{4 if float(scale) >= 3 else 2}x" if method == "relay" else f"-RTX{float(scale):g}x"
+
+
+def build_upscale(project: dict, item: dict, env: Env | None = None) -> Build:
+    """item: {name, subfolder, kind: video|image, method: rtx|relay, scale, quality, detail,
+    out: video|images, fps, start, length, chunk, stem}."""
+    env = env or Env()
+    s = project.get("settings") or {}
+    item = item or {}
+    method = item.get("method") if item.get("method") in UPSCALE_METHODS else "rtx"
+    kind = "video" if item.get("kind") == "video" else "image"
+    out = "images" if kind == "image" or item.get("out") == "images" else "video"
+    if method == "vfi" and kind != "video":
+        raise BuildError("Frame interpolation is for videos.")
+    need = (["RTXVideoSuperResolution"] if method == "rtx" else list(SEEDVR_NODES) if method == "seedvr"
+            else VFI_NODES + ["MiniMaxH3FrameRange"] if method == "vfi"
+            else [c for c in RELAY_NODES if c != "MiniMaxH3FrameRange"])
+    need += ["LoadImage", "SaveImage"] if kind == "image" else ["MiniMaxH3LoadVideo"]
+    if kind == "video" and out == "video":
+        need += ["MiniMaxH3UpscaleChunk", "MiniMaxH3SaveAudio"]
+    elif kind == "video":
+        need += ["SaveImage"]
+    missing = [c for c in need if not env.has(c)]
+    if missing:
+        raise BuildError("ComfyUI is missing node(s) this needs:\n  " +
+                         "\n  ".join(f"{c} — from {PACKS.get(c, 'ComfyUI core')}" for c in missing))
+    name, sub = str(item.get("name") or ""), str(item.get("subfolder") or "").strip("/")
+    if not name or "/" in name or "\\" in name or name.startswith(".") or ".." in sub.split("/") or sub.startswith(("/", "\\")):
+        raise BuildError(f"Not a file in the input folder: {sub}/{name}")
+    rel = f"{sub}/{name}" if sub else name
+    q = item.get("quality") if item.get("quality") in VSR_QUALITIES else "ULTRA"
+    if method == "relay":                       # 0.37.2: x2 or x4, each with its own model and VAE
+        scale = 4.0 if float(item.get("scale") or 2) >= 3 else 2.0
+    elif method == "seedvr":
+        scale = _num(item.get("scale", 2), "Upscale factor", 1, 4)
+    elif method == "vfi":
+        scale = int(_num(item.get("scale", 2), "Frame multiplier", 2, 8, kind=int))
+    else:
+        scale = _num(item.get("scale", 2), "Upscale factor", 1, 4)
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", str(item.get("stem") or os.path.splitext(name)[0])).strip("_")[:80] or "upscaled"
+    suffix = upscale_suffix(method, scale)
+    base = f"{OUTPUT_SUBFOLDER}/{project_slug(project)}/Upscaled"
+    rs = dict(s, relay_detail=_num(item.get("detail", s.get("relay_detail", 0.4)), "RelayVSR detail", 0, 4))
+    if method == "relay" and scale == 4:
+        rs.update(relay_model=RELAY4_MODEL, relay_vae=RELAY4_VAE)
+    warnings = []
+    g = _Graph()
+
+    def upscale(images):
+        if method == "vfi":                  # interpolated already, nothing to upscale
+            return images
+        if method == "relay":
+            return _relay_up(g, images, rs, "1")
+        if method == "seedvr":
+            return _seedvr_up(g, images, {"model": item.get("model"), "vae": item.get("vae"), "scale": scale,
+                                          "color": item.get("color"), "seed": item.get("seed")})
+        return g.add("vsr", "RTXVideoSuperResolution", "RTX Video Super Resolution", images=images,
+                     resize_type="scale by multiplier", **{"resize_type.scale": scale}, quality=q)
+    nodes = {}
+    if kind == "image":
+        img = g.add("src", "LoadImage", f"Picture {name}", image=rel)
+        g.add("save", "SaveImage", f"Save {stem}{suffix}", images=upscale(img), filename_prefix=f"{base}/{stem}{suffix}")
+        nodes = {"save": "save", "sampler": "save", "longshot": "save"}
+    else:
+        fps = _num(item.get("fps") or FPS, "Frame rate", 1, 240)
+        start = int(_num(item.get("start", 0) or 0, "Start frame", 0, 1e8))
+        length = int(_num(item.get("length", 0) or 0, "Frames", 0, 1e7))
+        chunk = int(_num(item.get("chunk", 0) or 0, "Chunk", 0, 100000))
+        lead = 1 if method == "vfi" and start > 0 else 0       # vfi: the previous part's last frame, to bridge the seam
+        load = g.add("src", "MiniMaxH3LoadVideo", f"Video {name}", video=f"{rel} [input]", skip_first_frames=start - lead,
+                     frame_load_cap=length + lead if length else 0, width=0, height=0, force_rate=float(fps))
+        images = _out(load, 0)
+        if method == "vfi":
+            m = g.add("vfi_model", "FrameInterpolationModelLoader", "Frame interpolation model",
+                      model_name=str(item.get("model") or VFI_MODEL))
+            images = g.add("vfi", "FrameInterpolate", f"Frame interpolation ×{scale}", interp_model=m, images=images,
+                           multiplier=int(scale))
+            if lead:                                            # its first frame closed the previous part
+                images = _out(g.add("vfi_trim", "MiniMaxH3FrameRange", "Drop the bridging frame", images=images,
+                                    start=1, length=10_000_000), 0)
+        if out == "images":
+            g.add("save", "SaveImage", f"Save {stem}{suffix} frames", images=upscale(images),
+                  filename_prefix=f"{base}/{stem}{suffix}/{stem}")
+            nodes = {"save": "save", "sampler": "save", "longshot": "save"}
+        else:
+            fmt = _video_format(env, warnings)
+            work = f"{base}/_work/{stem}{suffix}_c{chunk:04d}"
+            if method == "vfi":
+                sc = 1.0
+            else:
+                images, sc = (upscale(images), 1.0) if method in ("relay", "seedvr") else (images, scale)
+            g.add("up", "MiniMaxH3UpscaleChunk", f"Upscale {stem} part {chunk + 1}", images=images, start=0,
+                  length=10_000_000, scale=sc, quality=q, filename_prefix=work,
+                  codec=_codec_for(fmt, int(item.get("width") or 0), int(item.get("height") or 0),
+                                   1.0 if method == "vfi" else float(scale)), master_prefix="",
+                  frame_rate=float(fps) * (scale if method == "vfi" else 1))
+            g.add("wav", "MiniMaxH3SaveAudio", f"Sound of {stem} part {chunk + 1}", audio=_out(load, 2),
+                  filename_prefix=f"{work}_audio")
+            nodes = {"up": "up", "wav": "wav", "sampler": "up", "longshot": "up"}
+    return Build(prompt=g.nodes, width=0, height=0, chain=[], nodes=nodes, filename_prefix=base,
+                 video_format="", warnings=warnings)
 
 
 def build_image_upscale(project: dict, item: dict, env: Env | None = None) -> Build:

@@ -445,6 +445,33 @@ def system_stats():
     return out
 
 
+def pick_folder_dialog():
+    """The system folder picker (Windows: the Explorer folder window, on top). None when cancelled."""
+    if os.name == "nt":
+        script = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                  "Add-Type -AssemblyName System.Windows.Forms; "
+                  "$o = New-Object System.Windows.Forms.Form -Property @{TopMost=$true; ShowInTaskbar=$false}; "
+                  "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
+                  "$f.Description = 'Choose a folder of videos or pictures to upscale'; "
+                  "$f.ShowNewFolderButton = $false; "
+                  "if ($f.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($f.SelectedPath) }")
+        res = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", script], capture_output=True,
+                             timeout=900, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        out = (res.stdout or b"").decode("utf-8", "replace").strip()
+        return out or None
+    try:
+        import tkinter
+        from tkinter import filedialog
+        root = tkinter.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        got = filedialog.askdirectory(title="Choose a folder of videos or pictures to upscale")
+        root.destroy()
+        return got or None
+    except Exception as err:
+        raise RuntimeError(f"No folder window on this system ({err}): type the folder's path instead.") from None
+
+
 def probe_video(path):
     ffmpeg = _ffmpeg_path()
     if not ffmpeg:
@@ -537,6 +564,24 @@ def clear_longshot_cache():
     mod.clear_segment_cache()
     gc.collect()
     return n
+
+
+def register_seedvr_folder():
+    """0.38.2: SeedVR2 files kept where the SeedVR2 custom node keeps them (models/SEEDVR2) are also
+    offered to ComfyUI's own loaders (diffusion models and VAEs), so the native SeedVR2 nodes find them."""
+    try:
+        import folder_paths
+        root = folder_paths.models_dir
+        for name in os.listdir(root):
+            path = os.path.join(root, name)
+            if name.lower() == "seedvr2" and os.path.isdir(path):
+                for kind in ("diffusion_models", "vae"):
+                    if path not in folder_paths.get_folder_paths(kind):
+                        folder_paths.add_model_folder_path(kind, path)
+                    getattr(folder_paths, "filename_list_cache", {}).pop(kind, None)
+                logger.info("H3 Long Shot Studio: SeedVR2 files in %s are offered to the native loaders", path)
+    except Exception as err:                 # never stops the Studio from loading
+        logger.warning("H3 Long Shot Studio: couldn't add the SeedVR2 folder: %s", err)
 
 
 def register_video_formats():
@@ -674,7 +719,8 @@ def options_payload():
             return []
 
     classes = _node_classes()
-    feature_classes = sorted(set(gb.PACKS) | {"UNETLoader", "LoraLoaderModelOnly", "TextGenerateV2", "JsonExtractString", gb.IMAGE_NODE})
+    feature_classes = sorted(set(gb.PACKS) | {"UNETLoader", "LoraLoaderModelOnly", "TextGenerateV2", "JsonExtractString", gb.IMAGE_NODE,
+                                               "ImageScaleToTotalPixels", "PrimitiveInt"})
     input_dir = folder_paths.get_input_directory()
     return {
         "version": VERSION,
@@ -682,6 +728,7 @@ def options_payload():
         "clips": names("text_encoders"),
         "vaes": names("vae"),
         "loras": names("loras"),
+        "vfi_models": names("frame_interpolation"),              # 0.38.1: RIFE / FILM
         "melband": names("diffusion_models"),
         "images": pj.list_inputs(input_dir)["images"],
         "audio": pj.list_inputs(input_dir)["audio"],
@@ -711,6 +758,11 @@ def options_payload():
         "still_frames": gb.STILL_FRAMES, "still_tail": gb.STILL_TAIL,
         "still_nodes": all(c in classes for c in ("MiniMaxH3ReferenceToVideo", "SamplerCustomAdvanced", "ImageFromBatch")),
         "text_gen": "TextGenerateV2" in classes and "JsonExtractString" in classes,
+        # 0.34.0: Ideogram 4.6
+        "ideo_megapixels": gb.IDEO_MEGAPIXELS,
+        "ideo_nodes": all(c in classes for c in gb.IDEO_NODES),
+        "ideo_magic": "Ideogram46MagicPrompt" in classes,
+        "ideo_snapback": "Ideogram46Snapback" in classes,
     }
 
 
@@ -1046,7 +1098,7 @@ class ModelDownloads:
             job = self.jobs.get(key)
             if job and job["active"]:
                 return dict(job)
-            job = {"name": spec["name"], "url": spec["url"], "folder": folder, "path": os.path.join(folder, spec["name"]),
+            job = {"name": spec["name"], "url": spec["url"], "gated": bool(spec.get("gated")), "folder": folder, "path": os.path.join(folder, spec["name"]),
                    "bytes": 0, "total": None, "done": False, "error": None, "cancel": False, "active": True}
             self.jobs[key] = job
         threading.Thread(target=self._run, args=(key, job), name=f"h3-download-{key}", daemon=True).start()
@@ -1072,6 +1124,7 @@ class ModelDownloads:
     @staticmethod
     def _fetch(job):
         import urllib.request
+        import urllib.error
         os.makedirs(job["folder"], exist_ok=True)
         dest, part = job["path"], job["path"] + ".part"
         if os.path.isfile(dest):
@@ -1079,10 +1132,21 @@ class ModelDownloads:
             return
         have = os.path.getsize(part) if os.path.isfile(part) else 0
         headers = {"User-Agent": "H3-Long-Shot-Studio"}
+        token = hf_token() if "huggingface.co/" in job["url"] else None
+        if token:                                   # 0.34.0: gated files (Ideogram 4.6)
+            headers["Authorization"] = f"Bearer {token}"
         if have:
             headers["Range"] = f"bytes={have}-"
         req = urllib.request.Request(job["url"], headers=headers)
-        with urllib.request.urlopen(req, timeout=60) as r:
+        try:
+            r = urllib.request.urlopen(req, timeout=60)
+        except urllib.error.HTTPError as err:
+            if err.code in (401, 403) and job.get("gated"):
+                raise RuntimeError("This file is gated: accept its license on the Hugging Face page (the link), then "
+                                   + ("check your Hugging Face token can read it." if token else
+                                      "log in once with `hf auth login` (or set HF_TOKEN) on the ComfyUI machine, and download again.")) from None
+            raise
+        with r:
             resumed = have and r.status == 206
             length = r.headers.get("Content-Length")
             if length is not None:
@@ -1101,6 +1165,20 @@ class ModelDownloads:
         if job["total"] is not None and job["bytes"] != job["total"]:
             raise RuntimeError(f"The download stopped at {job['bytes']} of {job['total']} bytes. Download again to resume.")
         os.replace(part, dest)
+
+
+def hf_token():
+    """0.34.0: a Hugging Face token for gated files: HF_TOKEN / HUGGING_FACE_HUB_TOKEN, or the one
+    `hf auth login` saved."""
+    for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        if os.environ.get(k, "").strip():
+            return os.environ[k].strip()
+    home = os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
+    try:
+        with open(os.path.join(home, "token"), encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
 
 
 _DOWNLOADS = ModelDownloads()
@@ -1476,7 +1554,7 @@ def register(routes=None):
         context_notes = []
         if not body.get("take_clips") and not body.get("export_clips") and not body.get("face_try") \
                 and not body.get("refine_try") and not body.get("face_swap") and not body.get("image") \
-                and not body.get("image_up"):
+                and not body.get("image_up") and not body.get("upscale"):
             context_notes = await asyncio.get_running_loop().run_in_executor(
                 None, add_context_frames, project, bool(body.get("dry_run")), body.get("upto"),
                 bool(body.get("standalone")))
@@ -1489,9 +1567,12 @@ def register(routes=None):
                 built = gb.build_refine_try(project, body["refine_try"], env=current_env())
             elif isinstance(body.get("image_up"), dict):
                 built = gb.build_image_upscale(project, body["image_up"], env=current_env())
+            elif isinstance(body.get("upscale"), dict):                 # 0.37.0: the Upscale tab
+                built = gb.build_upscale(project, body["upscale"], env=current_env())
             elif isinstance(body.get("image"), dict):
                 # 0.21.0: the video model makes the still unless the H3-Image engine is chosen
-                builder = gb.build_image if body["image"].get("engine") == "h3image" else gb.build_still
+                eng = body["image"].get("engine")
+                builder = gb.build_image if eng == "h3image" else gb.build_ideogram if eng == "ideogram" else gb.build_still
                 if gb.clean_regions(body["image"].get("regions")) and isinstance(body["image"].get("edit"), dict):
                     # 0.25.0: region edits (boxes drawn on the picture being edited)
                     item = image_with_dims(body["image"])
@@ -1499,8 +1580,8 @@ def register(routes=None):
                     if item.get("region_mode") == "zoom":
                         crops = await asyncio.get_running_loop().run_in_executor(None, region_cuts, project, item)
                     built = gb.build_regions(project, item, builder, env=current_env(), crops=crops)
-                elif builder is gb.build_image:
-                    built = gb.build_image(project, image_with_dims(body["image"]), env=current_env())
+                elif builder in (gb.build_image, gb.build_ideogram):
+                    built = builder(project, image_with_dims(body["image"]), env=current_env())
                 else:
                     built = gb.build_still(project, body["image"], env=current_env())
             elif isinstance(body.get("face_swap"), dict):
@@ -1856,6 +1937,58 @@ def register(routes=None):
         if info.get("duration") is None:
             return error("ffmpeg couldn't read that video.")
         return web.json_response(info)
+
+    # 0.37.0: the Upscale tab
+    @routes.post("/longshot/upscale/stage")
+    async def upscale_stage(request):
+        """{folder}: its videos and pictures, linked into the input folder, each with its length,
+        frame rate and size."""
+        import folder_paths
+        body = await request.json()
+        try:
+            got = await asyncio.get_running_loop().run_in_executor(
+                None, pj.stage_folder, folder_paths.get_input_directory(), body.get("folder"))
+        except (ValueError, OSError) as err:
+            return error(err)
+        for f in got["files"]:
+            if f["kind"] == "video":
+                path = os.path.join(folder_paths.get_input_directory(), *f["subfolder"].split("/"), f["name"])
+                f["info"] = await asyncio.get_running_loop().run_in_executor(None, probe_video, path)
+        return web.json_response(got)
+
+    @routes.post("/longshot/pick-folder")
+    async def pick_folder(request):
+        """0.37.1: a folder chosen in the system's own folder window, on the ComfyUI computer (for a
+        browser on that same computer). {folder: "" when cancelled}."""
+        try:
+            got = await asyncio.get_running_loop().run_in_executor(None, pick_folder_dialog)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as err:
+            return error(err)
+        return web.json_response({"folder": got or ""})
+
+    @routes.post("/longshot/upscale/finish")
+    async def upscale_finish(request):
+        """{project, name, chunks: [file], audios: [file], sound}: one upscaled video put together."""
+        import folder_paths
+        body = await request.json()
+        ffmpeg = _ffmpeg_path()
+        if not ffmpeg:
+            return error("ffmpeg isn't available.")
+        source = None                               # 0.38.1: the original video, for its own sound
+        src = body.get("source") if isinstance(body.get("source"), dict) else None
+        if src and src.get("name"):
+            root = os.path.realpath(folder_paths.get_input_directory())
+            path = os.path.realpath(os.path.join(root, *str(src.get("subfolder") or "").split("/"), str(src["name"])))
+            if path.startswith(root + os.sep) and os.path.isfile(path):
+                source = path
+        try:
+            got = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: pj.finish_upscale(folder_paths.get_output_directory(), str(body.get("project") or ""),
+                                                body.get("name"), body.get("chunks"), body.get("audios"), ffmpeg,
+                                                keep_sound=body.get("sound", True) is not False, source=source))
+        except (ValueError, RuntimeError, OSError) as err:
+            return error(err)
+        return web.json_response(got)
 
     @routes.get("/longshot/filmstrip")
     async def filmstrip(request):
@@ -2512,6 +2645,7 @@ def register(routes=None):
         register_video_formats()
     except Exception as err:
         logger.warning("H3 Long Shot Studio: couldn't add its video formats: %s", err)
+    register_seedvr_folder()                  # 0.38.2
     try:
         apply_model_folders()
     except Exception as err:      # a broken settings file mustn't stop the page

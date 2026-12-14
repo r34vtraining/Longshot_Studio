@@ -148,9 +148,15 @@ const DEFAULT_SETTINGS = {
     // 0.21.0: the engine. "video" (default): the H3 video model from Settings renders a tiny clip and
     // its middle frame is the picture; "h3image": MiniMax-H3-Image (the 0.20.0 engine)
     engine: "video", frames: 22, tail: "", upscale: false, scale: 2, quality: "ULTRA", vmp: 1, vaspect: "16:9",
-    style_line: "", summary: "" },                 // 0.21.5: the stills' own (empty: the Video side's style line / automatic)
+    style_line: "", summary: "",
+    // 0.34.0: Ideogram 4.6 dev (engine "ideogram"): its own model, Qwen3-VL 8B encoder, magic prompt LoRA, FLUX.2 VAE
+    ideo_model: "", ideo_clip: "", ideo_lora: "", ideo_vae: "", ideo_mp: 4, ideo_steps: 12, ideo_sampler: "euler",
+    ideo_snapback: true, ideo_ref_mp: 1 },                 // 0.21.5: the stills' own (empty: the Video side's style line / automatic)
 };
 
+// 0.33.1: a new project's Style line (fill in the two brackets)
+const DEFAULT_STYLE_LINE = "Cinematic photoreal, shallow depth of field, [time of day], [light source and direction]. " +
+  "Restrained contrast, natural skin tones, subdued colors.";
 function normalize(p) {
   p.version = p.version || 1;
   p.name = p.name || "Untitled";
@@ -193,7 +199,7 @@ function normalize(p) {
     const st = x && x.take ? String(x.take).replace(/\.safetensors$/, "") : "";
     if (st && !(st in p.take_texts) && x.rendered && typeof x.rendered.text === "string" && x.rendered.text.trim()) p.take_texts[st] = x.rendered.text;
   }
-  p.style = Object.assign({ summary: "", retention: "", style_line: "", soundscape: "", music: "N/A",
+  p.style = Object.assign({ summary: "", retention: "", style_line: DEFAULT_STYLE_LINE, soundscape: "", music: "N/A",
     task_types: ["reference generation"] }, p.style || {});
   p.shots = (p.shots || []).map((s) => ({ id: s.id || uid("s"), text: s.text || "",
     group: typeof s.group === "string" && s.group ? s.group : null,      // 0.17.19: its group (folder)
@@ -302,6 +308,13 @@ function normalize(p) {
   s.rtx_vsr.on = false;            // 0.28.3: previews are never upscaled (the switch is gone)
   s.loras = [0, 1, 2].map((i) => Object.assign({ on: false, name: null, strength: 1.0 }, (s.loras || [])[i] || {}));
   s.image = Object.assign({}, DEFAULT_SETTINGS.image, s.image || {});       // 0.20.0
+  // 0.36.0: the Images side's LoRAs, per engine
+  const il = s.image.loras && typeof s.image.loras === "object" && !Array.isArray(s.image.loras) ? s.image.loras : {};
+  s.image.loras = {};
+  for (const eng of ["h3image", "ideogram"]) {
+    const list = Array.isArray(il[eng]) ? il[eng] : [];
+    s.image.loras[eng] = [0, 1, 2].map((i) => Object.assign({ on: false, name: "", strength: 1 }, list[i] || {}));
+  }
   p.settings = s;
   p.images = normImages(p.images);                                          // 0.20.0: References + Pictures
   p.last_output = p.last_output || null;
@@ -2193,6 +2206,7 @@ function jobTitle(spec, pass, of, ids) {
     case "swap": return `Face swap · ${spec.what || "video"}`;
     case "image": return `Picture · ${spec.what || "image"}${ofTxt}`;        // 0.20.0
     case "imageup": return `Upscale · ${spec.what || "picture"}`;             // 0.21.3
+    case "upscale": return `Upscale · ${spec.what || "file"}${spec.chunks > 1 ? ` · part ${spec.chunk + 1}/${spec.chunks}` : ""}`;   // 0.37.0
     default: return spec.type;
   }
 }
@@ -2543,6 +2557,7 @@ function jobOpts(job) {
   if (sp.type === "swap") return swapOpts(sp);          // 0.18.0
   if (sp.type === "image") return imageOpts(sp, job);   // 0.20.0
   if (sp.type === "imageup") return imageUpOpts(sp);    // 0.21.3
+  if (sp.type === "upscale") return upscaleOpts(sp);    // 0.37.0
   if (sp.type === "refine") {
     const s = shot(sp.target);
     if (!s || s.kind === "clip" || !s.take) return null;
@@ -3098,20 +3113,20 @@ function pickFields(o, keys) {
 async function queueJob({ upto, dry, kind, label, note, onDone, final = false, finalUp = true, standalone = false, batch = null,
   omit = null, trimLeft = false, takeClips = null, chunk = null, exportClips = null, extra = null, jobId = null,
   joins = null, takeAudio = null, faceTry = null, refineTry = null, stems = null, faceSwap = null, image = null, imageUp = null,
-  queuedRefs = null }) {
+  queuedRefs = null, upscale = null }) {
   if (S.busy) return;
   if (Object.keys(S.uploading).length) { toast("Wait for the image upload to finish."); return; }
   S.error = null;
   const dryBox = () => { if (kind === "dry") showModal("Dry run · it stopped with an error", S.error); };
   if (comfyTooOld()) { S.error = comfyTooOldText(); dryBox(); render(); return; }
-  const missing = kind === "clips" || kind === "export" || kind === "align" || kind === "face" || kind === "stems" || kind === "swap" || kind === "image" || kind === "imageup" ? [] : missingRefs();
+  const missing = kind === "clips" || kind === "export" || kind === "align" || kind === "face" || kind === "stems" || kind === "swap" || kind === "image" || kind === "imageup" || kind === "upscale" ? [] : missingRefs();
   if (missing.length) {
     S.error = `${missing.length} reference${missing.length > 1 ? "s are" : " is"} missing — relink or bypass ${missing.length > 1 ? "them" : "it"}.`;
     dryBox();
     render();
     return;
   }
-  const lost = kind === "stems" || kind === "imageup" ? [] : kind === "face" ? missingFaceModels(P()) : kind === "image" ? missingImageModels(P()) : missingModels(P());
+  const lost = kind === "stems" || kind === "imageup" || kind === "upscale" ? [] : kind === "face" ? missingFaceModels(P()) : kind === "image" ? missingImageModels(P()) : missingModels(P());
   if (kind === "refine" && S.opts && !matchModel(P().settings.refine.model, S.opts.models)) lost.push(`Refine model (${P().settings.refine.model || "none"})`);
   if (lost.length) {
     S.error = `Model file${lost.length > 1 ? "s" : ""} not found in ComfyUI's model folders: ${lost.join(", ")}. ` +
@@ -3206,7 +3221,8 @@ async function queueJob({ upto, dry, kind, label, note, onDone, final = false, f
     toast(`${titleOf(shotById(target))} has no prompt: it only holds its time on the film. Write a prompt to render it.`);
     return;
   }
-  if (!project.shots.some((x) => !x.bypassed && !drop.has(x.id))) {
+  // 0.34.1: Pictures don't render Shots, so a timeline with no prompts doesn't stop them
+  if (kind !== "image" && kind !== "imageup" && kind !== "upscale" && !project.shots.some((x) => !x.bypassed && !drop.has(x.id))) {
     undoSeeds();
     toast("Nothing to render: the Shots here have empty prompts (they only hold time).");
     return;
@@ -3232,6 +3248,7 @@ async function queueJob({ upto, dry, kind, label, note, onDone, final = false, f
       : faceSwap ? { project, face_swap: faceSwap }
       : image ? { project, image }
       : imageUp ? { project, image_up: imageUp }
+      : upscale ? { project, upscale }
       : stems ? { project, stems }
       : { project, upto, dry_run: !!dry, final, final_upscale: finalUp !== false, standalone, clips_for: clipsFor, chunk };
     built = await api("/longshot/build", { method: "POST", body });
@@ -3370,6 +3387,8 @@ async function finishIn(b, promptId, entry) {
     imageDone(b, entry.outputs || {});
   } else if (b.kind === "imageup") {
     imageUpDone(b, entry.outputs || {});
+  } else if (b.kind === "upscale") {
+    await upscaleDone(b, entry.outputs || {});
   } else if (b.kind === "align") {
     await alignDone(b, entry.outputs || {});
   } else if (b.kind === "stems") {
@@ -4852,11 +4871,19 @@ function exportItem(x) {
 }
 /** 0.28.1: the folder (and name suffix) of an upscaled export: Approved_Clips/RTX (-RTX), /VSR (-VSR). */
 const relayDetail = () => (Number.isFinite(Number(P().settings.relay_detail)) && P().settings.relay_detail !== null && P().settings.relay_detail !== "" ? Number(P().settings.relay_detail) : 0.4);
+const relayScale = () => (String(P().settings.relay_scale) === "4" ? 4 : 2);     // 0.37.3
+/** The RelayVSR files the Video side's export needs at its factor, missing ones only (keys of image_files). */
+function relayMissing() {
+  const o = S.opts || {}, files = o.image_files || {}, s = P().settings;
+  const rows = relayScale() === 4 ? [["relay4_model", "models"], ["relay4_vae", "vaes"]]
+    : [["relay2_model", "models", s.relay_model], ["relay2_vae", "vaes", s.relay_vae]];
+  return rows.filter(([key, kind, own]) => files[key] && o[kind] && !matchModel(own || files[key].name, o[kind])).map(([key]) => key);
+}
 const expVariant = () => (P().settings.export_relay ? "VSR" : P().settings.export_upscale ? "RTX" : "");
 /** 0.28.0: what an upscaled export was upscaled with (RTX scale and quality, or RelayVSR). */
 function upHead() {
   const s = P().settings, v = s.rtx_vsr || {};
-  return s.export_relay ? `RelayVSR ${s.relay_model || "x2"} d${relayDetail()}` : `${Number(v.scale || 2)}x ${v.quality || "ULTRA"}`;
+  return s.export_relay ? `RelayVSR ${relayScale() === 4 ? "x4" : s.relay_model || "x2"} d${relayDetail()}` : `${Number(v.scale || 2)}x ${v.quality || "ULTRA"}`;
 }
 /** What an upscaled export file was made with: same take + same settings = reuse it. */
 const upSig = () => {
@@ -4893,6 +4920,9 @@ function exportedToast(r, skipped, kept = 0) {
 }
 
 async function exportApproved() {
+  if (P().settings.export_relay && relayMissing().length) {   // 0.37.3
+    toast(`RelayVSR ×${relayScale()} needs its model files: download them next to the RelayVSR option first.`); return;
+  }
   if (!P()) return;
   try { await layoutReady(); } catch (e) { toast("Export failed: couldn't place the Shots on the film (" + e.message + ")."); return; }
   const items = approvedForExport();
@@ -5242,6 +5272,14 @@ function pinNext(s, by) {
 function fitLength(s, by) {
   const sl = slotOf(s, by);
   if (!sl || !sl.N || !sl.right) return "";
+  // 0.38.4: any Shot can change length: the Shots after it move with it (re-render what that changes)
+  // instead of it being capped to fit between them. 0.38.5: not with lip sync on: the Shots after it
+  // stay aligned to the song (this one fits between them, as before)
+  const au = P().audio || {};
+  if (!(au.lip_sync && au.file)) {
+    sl.N.pin = null;
+    return songOn() && renderedFrom(s) ? "The Shots after it move along the song: re-render them to keep their lip sync." : "";
+  }
   const len = (L) => (L ? L.we - L.vs : 0);
   const cap = len(sl.Lp) + len(sl.Ln);
   let w = windowFor(s, Number(s.seconds) || 0), note = "";
@@ -5478,7 +5516,7 @@ document.addEventListener("pointerup", () => {
       if (note) toast(note);
       shotEdited(d.s, "seconds");
       const sl = slotOf(d.s, d.by);
-      if (!(sl && sl.N && sl.right) && songOn() && active().slice(active().indexOf(d.s) + 1).some(isRendered)) {
+      if (!note && !(sl && sl.N && sl.right) && songOn() && active().slice(active().indexOf(d.s) + 1).some(isRendered)) {
         toast("The Shots after it move along the song: re-render them to keep their lip sync.");
       }
     }
@@ -6012,6 +6050,7 @@ function render() {
   keepScroll(drawAll);
 }
 function drawAll() {
+  renderUpscale();                     // 0.37.0
   renderHeader();
   renderCast();
   renderStyle();
@@ -7558,6 +7597,14 @@ function renderViewer() {
     $("tl-export-relay").checked = rOk && !!P().settings.export_relay; $("tl-export-relay").disabled = !rOk;
     const fr = $("tl-export-relay-free");        // 0.28.8
     if (fr) { if (document.activeElement !== fr) fr.value = String(P().settings.relay_free_every ?? 4); fr.closest("label").hidden = !P().settings.export_relay; }
+    const rs = $("tl-export-relay-scale");       // 0.37.3: x2 / x4
+    if (rs) { rs.value = String(relayScale()); rs.closest("label").hidden = !P().settings.export_relay; }
+    const rm = $("tl-relay-missing"), miss = P().settings.export_relay ? relayMissing() : [];
+    if (rm) {
+      const html = miss.length ? `<span class="missing">RelayVSR ×${relayScale()} needs:</span> ${miss.map((k) => fileLink((S.opts.image_files || {})[k], k)).join(" ")}` : "";
+      if (rm.__h !== html) { rm.__h = html; rm.innerHTML = html; }
+      rm.hidden = !miss.length;
+    }
     const dt = $("tl-export-relay-detail");      // 0.28.2
     if (dt) { if (document.activeElement !== dt) dt.value = String(relayDetail()); dt.closest("label").hidden = !P().settings.export_relay; } }
   $("tl-export-up").disabled = !vsrOk;
@@ -9505,6 +9552,7 @@ document.addEventListener("click", async (e) => {
   if (!el || el.disabled) return;
   const a = el.dataset.action;
   const p = P();
+  if (a.startsWith("up-")) { upscaleAction(a, el, e); return; }       // 0.37.0
   if (a === "mode" || a.startsWith("ipic-") || a.startsWith("iref-") || a.startsWith("ires-") || a.startsWith("iset-") || a.startsWith("outs-")) {
     imagesAction(a, el, e); return;            // 0.20.0
   }
@@ -10196,6 +10244,7 @@ document.addEventListener("change", async (e) => {
     el.value = String(p.settings.relay_free_every);
     return commit();
   }
+  if (el.id === "tl-export-relay-scale") { p.settings.relay_scale = el.value === "4" ? 4 : 2; return commit(); }   // 0.37.3
   if (el.id === "tl-export-relay-detail") {     // 0.28.2
     const v = Number(el.value);
     p.settings.relay_detail = Number.isFinite(v) ? Math.max(0, Math.min(2, v)) : 0.4;
@@ -10698,6 +10747,11 @@ document.addEventListener("keydown", (e) => {
   if (imagesOn()) {                                // 0.21.3: the Images side's own keys
     const cur = ipicCurrent();
     if (e.key === "t" || e.key === "T") { e.preventDefault(); setItheater(!IMG.theater); }
+    else if ((e.key === "f" || e.key === "F") && !e.shiftKey && cur.r && cur.r.orig && !(cur.pic && cur.pic.showEdit)) {
+      e.preventDefault();                          // 0.35.0: hold F: the original
+      const c = document.querySelector("#ipreview [data-icmp]");
+      if (c) c.classList.add("orig-on");
+    }
     else if (e.key === "f" || e.key === "F") { e.preventDefault(); ipreviewFullscreen(); }
     else if (e.key === "Escape" && IMG.theater && !document.fullscreenElement) { e.preventDefault(); setItheater(false); }
     else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && cur.pic && cur.pic.results.length) {
@@ -11262,6 +11316,7 @@ const DROP_PANELS = ["#cast-panel", "#audio-panel", "#shots-panel"];
  *  the Audio panel (the song), or the Shots list (a video clip). */
 function dropTargetOf(e) {
   if (!P() || !e.target.closest) return null;
+  if (upscaleOn()) { const m = e.target.closest("#upscale-main"); return m ? { zone: "upscale", el: $("upfiles-panel"), id: null } : null; }   // 0.37.0
   if (editing && editing.kind === "cast" && !$("editor").hidden) {
     // Item 8: anywhere on the open editor replaces its image; nothing behind it
     return e.target.closest("#editor") ? { zone: "cast", el: $("editor").querySelector(".editor"), id: editing.id } : null;
@@ -11330,6 +11385,8 @@ window.addEventListener("drop", (e) => {
   else if (t.zone === "anchor") anchorUpload(t.id, e.dataTransfer.files);
   else if (t.zone === "irefs") irefAddFiles(e.dataTransfer.files);                 // 0.20.0
   else if (t.zone === "iedit") ipicEditFiles(t.id, e.dataTransfer.files);
+  else if (t.zone === "ipreview") { const pic = previewDropPic(); if (pic) ipicEditFiles(pic.id, e.dataTransfer.files); }
+  else if (t.zone === "upscale") upAddFiles(e.dataTransfer.files);       // 0.37.0
 });
 
 async function clearSegments() {
@@ -12477,6 +12534,7 @@ function currentFor(target) {
   if (target === "face_model") return s.face.model;
   if (target === "swap_model") return s.face_swap.model;
   if (target.startsWith("image_")) return s.image[target.slice(6)];        // 0.20.0
+  if (target.startsWith("ilora:")) { const l = (iloraList() || [])[+target.slice(6)]; return l ? l.name : ""; }   // 0.36.0
   if (target.startsWith("lora:")) return s.loras[+target.slice(5)].name;
   return s[target];
 }
@@ -12552,6 +12610,7 @@ async function mbPick(name) {
   if (t === "face_model") { s.face.model = name; return commit(); }
   if (t === "swap_model") { s.face_swap.model = name; return commit(); }
   if (t.startsWith("image_")) { s.image[t.slice(6)] = name; return commit(); }     // 0.20.0
+  if (t.startsWith("ilora:")) { const l = (iloraList() || [])[+t.slice(6)]; if (l) l.name = name; return commit(); }   // 0.36.0
   const matters = t === "turbo" ? s.turbo.on : t.startsWith("lora:") ? s.loras[+t.slice(5)].on : true;
   const what = t === "turbo" ? "the Turbo LoRA" : t.startsWith("lora:") ? `LoRA ${+t.slice(5) + 1}` : KEEPABLE[t] || "the model";
   let mode = "all";
@@ -13220,7 +13279,7 @@ for (const name of ["render", "renderShots", "renderDecision", "renderViewer", "
 // 0.17.45: a refresh mid-render. The running job keeps its ComfyUI run (prompt id and what
 // was built) in the saved queue; after the page loads, a run still going is watched again
 // and a run that finished meanwhile is saved as its take(s), the same as without the refresh.
-const RESUME_TYPES = new Set(["shot", "through", "all", "face", "refine", "stems", "swap", "image", "imageup"]);
+const RESUME_TYPES = new Set(["shot", "through", "all", "face", "refine", "stems", "swap", "image", "imageup", "upscale"]);
 function keepRun(b) {
   const job = b && b.jobId && Q.jobs.find((j) => j.id === b.jobId);
   if (!job || !RESUME_TYPES.has(job.spec.type)) return;
@@ -13363,6 +13422,7 @@ function normImages(im) {
 }
 
 const imagesOn = () => IMG.mode === "images";
+const upscaleOn = () => IMG.mode === "upscale";        // 0.37.0
 const ipics = () => P().images.pictures;
 const irefs = () => P().images.refs;
 const ipicById = (id) => ipics().find((x) => x.id === id) || null;
@@ -13373,22 +13433,30 @@ const ipicNum = (pic) => ipics().indexOf(pic) + 1;
 const imgSet = () => P().settings.image;
 const imgNodeOk = () => !S.opts || !S.opts.nodes || S.opts.nodes.MiniMaxH3ImageConditioning !== false;
 const textGenOk = () => !S.opts || S.opts.text_gen !== false;
-// 0.21.0: stills from the video model (the default engine)
-const stillEngine = () => imgSet().engine !== "h3image";
+// 0.21.0: stills from the video model (the default engine); 0.34.0: or Ideogram 4.6
+const ENGINES = ["video", "h3image", "ideogram"];
+const imgEngine = () => ENGINES.includes(imgSet().engine) ? imgSet().engine : "video";
+const stillEngine = () => imgEngine() === "video";
+const ideoEngine = () => imgEngine() === "ideogram";
+const ENGINE_NAMES = { video: "the video model", h3image: "H3-Image", ideogram: "Ideogram 4.6" };
 const stillNodesOk = () => !S.opts || S.opts.still_nodes !== false;
-const engineOk = () => stillEngine() ? stillNodesOk() : imgNodeOk();
+const ideoNodesOk = () => !S.opts || S.opts.ideo_nodes !== false;
+const engineOk = () => stillEngine() ? stillNodesOk() : ideoEngine() ? ideoNodesOk() : imgNodeOk();
+const engineFix = () => stillEngine() ? "Update ComfyUI: it has no MiniMax H3 Reference to Video node."
+  : ideoEngine() ? "Ideogram 4.6 needs ComfyUI 0.48.0 or later: update ComfyUI, then restart it." : "The H3-Image engine needs ComfyUI 0.44.0 or later.";
 function mpList() {
   const o = S.opts || {};
+  if (ideoEngine()) return o.ideo_megapixels || [1, 2, 4, 8, 12, 16];
   return stillEngine() ? (o.megapixels && o.megapixels.length ? o.megapixels : [0.5, 0.6, 0.8, 1, 1.2, 1.5, 2]) : (o.image_megapixels || [4, 8, 16]);
 }
 function picMp(pic) {
-  const im = imgSet(), list = mpList(), d = stillEngine() ? Number(im.vmp) : Math.max(4, Number(im.megapixels) || 4);
+  const im = imgSet(), list = mpList(), d = stillEngine() ? Number(im.vmp) : ideoEngine() ? Number(im.ideo_mp) || 4 : Math.max(4, Number(im.megapixels) || 4);
   // 0.21.3: H3-Image starts at 4 MP: a Picture set lower moves up to 4
-  if (!stillEngine() && pic.megapixels && pic.megapixels < 4) return list.includes(4) ? 4 : list[0];
+  if (imgEngine() === "h3image" && pic.megapixels && pic.megapixels < 4) return list.includes(4) ? 4 : list[0];
   return list.includes(pic.megapixels) ? pic.megapixels : list.includes(d) ? d : list[Math.floor(list.length / 2)];
 }
 const picAspect = (pic) => pic.aspect || (stillEngine() ? imgSet().vaspect : imgSet().aspect) || "1:1";
-const picSteps = (pic) => (pic && pic.steps) || (stillEngine() ? Number(P().settings.steps) || 8 : imgSet().steps);
+const picSteps = (pic) => (pic && pic.steps) || (stillEngine() ? Number(P().settings.steps) || 8 : ideoEngine() ? Number(imgSet().ideo_steps) || 12 : imgSet().steps);
 
 /** The picture a reference stands for: a Cast & Scenes card's (it follows the card), or its own file. */
 function irefFile(r) {
@@ -13426,6 +13494,7 @@ function ipicSize(pic) {
 function missingImageModels(p) {
   if (!S.opts) return [];
   if (stillEngine()) return missingModels(p);        // 0.21.0: the video model's files
+  if (ideoEngine()) return imageFileRows(true).filter((r) => !r.optional || ipics().some((x) => x.expand)).map((r) => `${r.label}${r.value ? ` (${r.value})` : ""}`);
   const im = p.settings.image, out = [];
   if (!matchModel(im.model, S.opts.models)) out.push(`Image model${im.model ? ` (${im.model})` : ""}`);
   if (!matchModel(im.vae, S.opts.vaes)) out.push(`Image VAE${im.vae ? ` (${im.vae})` : ""}`);
@@ -13436,20 +13505,23 @@ function missingImageModels(p) {
 
 // --- the Video | Images switch ------------------------------------------------
 function setMode(m) {
-  IMG.mode = m === "images" ? "images" : "video";
+  IMG.mode = m === "images" || m === "upscale" ? m : "video";        // 0.37.0: and Upscale
   store("h3studio.mode", IMG.mode);
-  const on = imagesOn();
-  $("video-main").hidden = on;
+  const on = imagesOn(), up = upscaleOn();
+  $("video-main").hidden = on || up;
   $("images-main").hidden = !on;
-  $("theater-slot").hidden = on;            // 0.21.9: each side's large view shows on its own side only
+  $("upscale-main").hidden = !up;
+  $("theater-slot").hidden = on || up;      // 0.21.9: each side's large view shows on its own side only
   if ($("itheater-slot")) $("itheater-slot").hidden = !on;
-  $("mode-video").setAttribute("aria-pressed", String(!on));
+  $("mode-video").setAttribute("aria-pressed", String(!on && !up));
   $("mode-images").setAttribute("aria-pressed", String(on));
+  $("mode-upscale").setAttribute("aria-pressed", String(up));
   // the Queue panel is one panel, shown on whichever side is open
   const q = $("queue-panel");
   if (q) {
     if (on) $("iqueue-slot").appendChild(q);
-    else if (q.parentElement && q.parentElement.id === "iqueue-slot") $("plan-panel").parentElement.appendChild(q);
+    else if (up) $("uqueue-slot").appendChild(q);
+    else if (q.parentElement && /^[iu]queue-slot$/.test(q.parentElement.id)) $("plan-panel").parentElement.appendChild(q);
   }
   if (on && S.ready) checkImageSetup();
   render();
@@ -13459,7 +13531,12 @@ function setMode(m) {
 function imageFileRows(onlyMissing = false) {
   const o = S.opts || {}, files = o.image_files || {}, s = P().settings, im = s.image;
   const have = (kind, v) => !!v && matchModel(v, o[kind]);
-  const rows = [
+  const rows = ideoEngine() ? [
+    { key: "ideo_model", label: "Ideogram 4.6 model", kind: "models", value: im.ideo_model },
+    { key: "ideo_clip", label: "Text encoder", kind: "clips", value: im.ideo_clip, note: "Qwen3-VL 8B (bf16 or int8)" },
+    { key: "ideo_vae", label: "VAE", kind: "vaes", value: im.ideo_vae, note: "FLUX.2" },
+    { key: "ideo_lora", label: "Magic prompt LoRA", kind: "loras", value: im.ideo_lora, note: "optional · Magic Prompt", optional: true },
+  ] : [
     { key: "model", label: "Image model", kind: "models", value: im.model },
     { key: "vae", label: "Image VAE", kind: "vaes", value: im.vae },
     { key: "clip", label: "Text encoder", kind: "clips", value: s.clip, note: "shared with the video renders (Settings)" },
@@ -13478,7 +13555,7 @@ function fileLink(f, key) {
     else here = `<button class="ghost xs" data-action="iset-dl" data-key="${esc(key)}" title="The Studio downloads it into models/${esc(f.folder)} on the ComfyUI machine (it keeps going if you leave the page; a stopped one resumes)">⬇ Download here</button>`;
   }
   return `<span class="ifile"><a class="dl" href="${esc(f.url)}" target="_blank" rel="noopener" title="The file on Hugging Face (download it with the browser)">⬇ ${esc(f.name)}</a>
-    <span class="muted">${esc(f.size)} · goes in</span> <code>models/${esc(f.folder)}/</code> ${here}</span>`;
+    <span class="muted">${f.size ? esc(f.size) + " · " : ""}goes in</span> <code>models/${esc(f.folder)}/</code> ${here}${f.gated ? ' <span class="muted small" title="Accept the license on the Hugging Face page first. Download here needs you logged in to Hugging Face on the ComfyUI machine (hf auth login) or HF_TOKEN set.">· gated: accept the license first</span>' : ""}</span>`;
 }
 // 0.20.0: downloads the Studio runs on the ComfyUI machine (/longshot/download-model), polled while one runs
 const DL = { st: {}, timer: null };
@@ -13528,8 +13605,17 @@ function checkImageSetup() {
   if (tab) {
     tab.classList.toggle("needs", !engineOk());
     tab.title = engineOk() ? (stillEngine() ? "Still pictures from the H3 video model, from the same project's references"
-      : "Still pictures with MiniMax-H3-Image, from the same project's references")
+      : `Still pictures with ${ideoEngine() ? "Ideogram 4.6" : "MiniMax-H3-Image"}, from the same project's references`)
       : "Images can't render on this ComfyUI: update it (the Images side says how)";
+  }
+  if (ideoEngine()) {
+    if (ideoNodesOk()) { b.hidden = true; return; }
+    const c = S.opts.comfy || {};
+    b.hidden = false;
+    b.innerHTML = `<b>Update ComfyUI.</b> This ComfyUI${c.version ? " (" + esc(c.version) + ")" : ""} can't run Ideogram 4.6: it needs ComfyUI <b>0.48.0</b> or later (an older one loads the 4.6 model as Ideogram 4, which ignores the picture being edited). ` +
+      `Update it (ComfyUI Desktop updates with the app; a manual install: <code>git pull</code> in the ComfyUI folder, ` +
+      `then <code>pip install -r requirements.txt</code>), restart it, and reload this page.`;
+    return;
   }
   if (stillEngine()) {
     if (stillNodesOk()) { b.hidden = true; return; }
@@ -13560,6 +13646,30 @@ function renderImages() {
   renderIpics();
   renderIpreview();
   renderIset();
+  renderIloras();
+}
+
+/** 0.36.0: the Images side's LoRAs: three per engine (H3-Image, Ideogram); the Video model engine
+ *  uses the Video side's LoRAs. */
+function iloraList() { const e = imgEngine(); return e === "video" ? null : imgSet().loras[e]; }
+function renderIloras() {
+  const o = S.opts || {}, list = iloraList(), open = !!S.iloraOpen;
+  $("ilora-summary").textContent = !list ? "the Video side's LoRAs"
+    : list.filter((l) => l.on && l.name).map((l) => `${shortModel(l.name)} ${Number(l.strength).toFixed(2)}`).join(" · ") || `none · ${ENGINE_NAMES[imgEngine()]}`;
+  $("ilora-chev").textContent = open ? "Hide ▴" : "Show ▾";
+  $("ilora-toggle").setAttribute("aria-expanded", String(open));
+  $("iloras-box").hidden = !open;
+  if (!open) return;
+  if (!list) {
+    $("iloras-box").innerHTML = `<div class="muted small" style="margin-top:10px">The Video model engine renders with the Video side's model, so it uses the LoRAs set there (Video side → LoRAs). Switch the engine to H3-Image or Ideogram 4.6 for LoRAs of their own.</div>`;
+    return;
+  }
+  $("iloras-box").innerHTML = `<div class="muted small" style="margin-top:10px">For ${esc(ENGINE_NAMES[imgEngine()])}: each engine keeps its own three. A LoRA has to be made for that model.</div>
+    <div class="loras">${list.map((l, i) => `<div class="lora${l.on ? "" : " off"}">
+      ${switchHTML(l.on, `data-action="iset-lora-on" data-i="${i}" aria-label="Image LoRA ${i + 1}"`, true)}
+      <div class="pick" style="flex:1 1 160px"><select data-iset="lora" data-i="${i}" aria-label="Image LoRA ${i + 1} file"${l.on ? "" : " disabled"}>${fileOptions(o.loras, l.name, "Choose a LoRA…")}</select>${browseBtn("loras", "ilora:" + i, !l.on)}</div>
+      <label class="strength"><input type="range" min="0" max="2" step="0.05" data-iset="lora_strength" data-i="${i}" value="${esc(l.strength)}"${l.on ? "" : " disabled"} aria-label="Image LoRA ${i + 1} strength"><output>${Number(l.strength).toFixed(2)}</output></label>
+    </div>`).join("")}</div>`;
 }
 
 function irefCard(r, n) {
@@ -13594,14 +13704,14 @@ function renderIstyle() {
   const open = foldPanel("istyle-panel", "istyleOpen", "istyle-fold", "istyle");
   const im = imgSet(), still = stillEngine();
   const vline = (P().style || {}).style_line || "";
-  $("istyle-summary").textContent = !still ? "not used by H3-Image"
+  $("istyle-summary").textContent = !still ? `not used by ${ENGINE_NAMES[imgEngine()]}`
     : [im.style_line ? "own style line" : vline ? "the Video side's style line" : "no style line",
       im.summary ? "own summary" : "automatic summary"].join(" · ");
   if (!open) return;
   const box = $("istyle");
   const active = document.activeElement;
   if (active && box.contains(active)) return;          // not while typing in it
-  box.innerHTML = `${still ? "" : '<div class="muted small" style="margin-bottom:8px">These go into stills from the video model. The H3-Image engine takes only each Picture\'s prompt.</div>'}
+  box.innerHTML = `${still ? "" : '<div class="muted small" style="margin-bottom:8px">These go into stills from the video model. The ${ENGINE_NAMES[imgEngine()]} engine takes only each Picture\'s prompt.</div>'}
     <label class="lbl iset-tail"><span>Summary <span class="muted small">· after [reference generation]; empty: "A single static frame: " + the Picture's prompt</span></span>
       <textarea data-iset="summary" rows="2" placeholder="A single static frame: …">${esc(im.summary || "")}</textarea></label>
     <label class="lbl iset-tail" style="margin-top:12px"><span>Style line <span class="muted small">· the look of every still, before [Shot 1]; empty uses the Video side's style line</span></span>
@@ -13659,7 +13769,7 @@ function ipicCard(pic) {
         (() => { const r = pic.results[pic.current]; const sd = r && r.seed !== null && r.seed !== undefined && r.seed !== "" ? Number(r.seed) : NaN;
           return Number.isFinite(sd) && sd >= 0 && Number(pic.seed) !== sd ? `<button class="ghost sm" data-action="ipic-seed-keep" data-id="${esc(pic.id)}" title="Use the seed of the result shown (${sd}) for this Picture's next renders, so you can change the prompt or references and keep the same seed">📌 Keep seed ${sd}</button>` : ""; })()}
       <label>Steps <input type="number" min="1" max="100" step="1" data-ipic="steps" data-id="${esc(pic.id)}" value="${picSteps(pic)}"${stillEngine() && !pic.steps ? ' title="From Settings (Video side) until you change it here"' : ""}></label>
-      ${stillEngine() ? "" : `<label title="Qwen3.5 rewrites the prompt into the long caption the model is tuned for, before the render (needs the prompt expander file in Image settings, and ComfyUI 0.44.0)"><input type="checkbox" data-ipic="expand" data-id="${esc(pic.id)}"${pic.expand ? " checked" : ""}${!textGenOk() ? " disabled" : ""}> Expand prompt${pic.expand && !matchModel(im.expander, (S.opts || {}).clips) ? ' <span class="missing small">· expander file missing</span>' : ""}</label>`}
+      ${stillEngine() ? "" : ideoEngine() ? `<label title="Ideogram's Magic Prompt: the Qwen3-VL text encoder with its LoRA turns the prompt into the JSON caption Ideogram reads (for an edit, a list of what changes and what stays). Needs the magic prompt LoRA in Image settings"><input type="checkbox" data-ipic="expand" data-id="${esc(pic.id)}"${pic.expand ? " checked" : ""}${(S.opts && S.opts.ideo_magic === false) ? " disabled" : ""}> Magic Prompt${pic.expand && !matchModel(im.ideo_lora, (S.opts || {}).loras) ? ' <span class="missing small">· LoRA file missing</span>' : ""}</label>` : `<label title="Qwen3.5 rewrites the prompt into the long caption the model is tuned for, before the render (needs the prompt expander file in Image settings, and ComfyUI 0.44.0)"><input type="checkbox" data-ipic="expand" data-id="${esc(pic.id)}"${pic.expand ? " checked" : ""}${!textGenOk() ? " disabled" : ""}> Expand prompt${pic.expand && !matchModel(im.expander, (S.opts || {}).clips) ? ' <span class="missing small">· expander file missing</span>' : ""}</label>`}
     </div>
     ${results || pending ? `<div class="ipic-results">${pending}${results}</div>` : ""}
   </div>`);
@@ -13695,13 +13805,37 @@ function renderIrender(pic) {
     <span class="irender-what muted small">Picture ${ipicNum(pic)}${pic.title ? " · " + esc(pic.title) : ""}</span>
     <label class="irender-count" title="How many to render, each with its own seed">×<input class="count" type="number" min="1" max="16" step="1" data-ipic="count" data-id="${esc(pic.id)}" value="${pic.count}" aria-label="How many"></label>`;
 }
+/** 0.35.0: an edited result over its original: a line that follows the mouse (Slider), or the original
+ *  while F is held (Hold F). */
+IMG.cmp = store("h3studio.icmp") === "slider" ? "slider" : "hold";
+function previewImg(r, orig) {
+  const main = `<img class="ipreview-img" alt="${esc(r.filename)}" src="${esc(viewURL(r) + "&preview=webp;85")}" data-action="ires-view" style="cursor:${IMG.theater ? "zoom-out" : "zoom-in"}" title="Click: ${IMG.theater ? "normal" : "large"} view${orig ? (IMG.cmp === "hold" ? " · hold F: the original" : " · the original is left of the line") : ""}" draggable="false">`;
+  if (!orig) return main;
+  return `<div class="icmp ${IMG.cmp}" data-icmp style="--x:50%">${main}
+      <img class="ipreview-img icmp-orig" alt="the original" src="${esc(viewURL(orig) + "&preview=webp;85")}" draggable="false" aria-hidden="true">
+      ${IMG.cmp === "slider" ? '<span class="icmp-line" aria-hidden="true"></span><span class="icmp-tag l">original</span><span class="icmp-tag r">edited</span>' : '<span class="icmp-tag hold">original</span>'}
+    </div>`;
+}
 function renderIpreview() {
   const { pic, r } = ipicCurrent();
   const el = $("ipreview");
   renderIrender(pic);
+  // 0.35.0: the picture being edited (dropped on the Preview, or chosen) shows until a result comes back
+  if (pic && pic.edit && (pic.showEdit || !r)) {
+    const e = pic.edit, f = { filename: e.image, subfolder: e.subfolder || "", type: e.type || "input" };
+    el.innerHTML = `<div class="panel-head"><div class="head-left"><h2>Preview</h2><span class="muted small">Picture ${ipicNum(pic)} · the picture to edit</span></div>
+      <div class="head-right">${r ? '<button class="ghost sm" data-action="ipic-working" title="Back to the results">Results ›</button>' : ""}
+        <button class="ghost sm" data-action="ipic-regions" data-id="${esc(pic.id)}" title="Draw boxes on it so only those parts change">▢ Regions</button>
+        <button class="ghost sm" data-action="ires-view" aria-pressed="${IMG.theater}" title="${IMG.theater ? "Back to the normal view (T or Esc)" : "Large view above the panels (T)"}">${IMG.theater ? "⤡ Normal view" : "⤢ Large view"}</button>
+        <button class="ghost sm" data-action="ires-fs" title="Full screen (F)">⛶</button></div></div>
+      <img class="ipreview-img" alt="${esc(e.label || e.image)}" src="${esc(viewURL(f) + "&preview=webp;85")}" data-action="ires-view" style="cursor:${IMG.theater ? "zoom-out" : "zoom-in"}" title="Click: ${IMG.theater ? "normal" : "large"} view" draggable="false">
+      <div class="ipreview-kv"><b>editing</b><span>${esc(e.label || e.image)}${e.width && e.height ? ` · ${e.width} × ${e.height}` : ""}</span>
+        <b>next</b><span>Write what to change in Picture ${ipicNum(pic)}'s prompt and press Render. Drop another picture here to edit that one instead.</span></div>`;
+    return;
+  }
   if (!pic || !r) {
     el.innerHTML = `<div class="panel-head"><div class="head-left"><h2>Preview</h2></div></div>
-      <div class="ipreview-empty">${pic ? "Nothing rendered yet for this Picture.<br>Write a prompt and press Render." : "Add a Picture to start."}</div>
+      <div class="ipreview-empty">${pic ? "Nothing rendered yet for this Picture.<br>Write a prompt and press Render." : "Add a Picture to start."}<br><span class="small">Or drop a picture here to edit it.</span></div>
 `;
     renderIrender(pic);
     return;
@@ -13710,9 +13844,11 @@ function renderIpreview() {
   el.innerHTML = `<div class="panel-head"><div class="head-left"><h2>Preview</h2><span class="muted small">Picture ${ipicNum(pic)}${pic.title ? " · " + esc(pic.title) : ""} · result ${i + 1} of ${total}</span></div>
       <div class="head-right"><button class="ghost sm" data-action="ipic-step" data-dir="-1"${i <= 0 ? " disabled" : ""} title="Newer result">‹</button><button class="ghost sm" data-action="ipic-step" data-dir="1"${i >= total - 1 ? " disabled" : ""} title="Older result">›</button>
         <button class="ghost sm" data-action="ires-view" aria-pressed="${IMG.theater}" title="${IMG.theater ? "Back to the normal view (T or Esc)" : "Large view above the panels (T) · ← → other results · F full screen"}">${IMG.theater ? "⤡ Normal view" : "⤢ Large view"}</button>
-        <button class="ghost sm" data-action="ires-fs" title="Full screen (F)">⛶</button>
+        ${r.orig ? `<div class="seg seg-sm" role="group" aria-label="Compare with the original"><button data-action="ires-cmp" data-v="slider" aria-pressed="${IMG.cmp === "slider"}" title="The original left of a line that follows the mouse">⇹ Slider</button><button data-action="ires-cmp" data-v="hold" aria-pressed="${IMG.cmp === "hold"}" title="The edit shows; hold F to see the original">Hold F</button></div>` : ""}
+        ${pic.edit ? '<button class="ghost sm" data-action="ipic-working" title="Show the picture being edited">Picture to edit</button>' : ""}
+        <button class="ghost sm" data-action="ires-fs" title="Full screen (${r.orig ? "Shift+F" : "F"})">⛶</button>
         <a class="ghost sm" href="${esc(viewURL(r))}" target="_blank" rel="noopener" title="Open the file at full size in a new tab">↗</a></div></div>
-    <img class="ipreview-img" alt="${esc(r.filename)}" src="${esc(viewURL(r) + "&preview=webp;85")}" data-action="ires-view" style="cursor:${IMG.theater ? "zoom-out" : "zoom-in"}" title="Click: ${IMG.theater ? "normal" : "large"} view">
+    ${previewImg(r, r.orig)}
     <div class="ipreview-acts">
       <button class="ghost sm" data-action="ires-ref-here" title="Add this result to the References above (as a picture file)">＋ Reference here</button>
       ${pic.plate ? `<button class="ghost sm up-btn" data-action="ipic-plate-cast" data-id="${esc(pic.id)}" title="Into Cast &amp; Scenes as the scene card ${esc(pic.plate.label)} (an empty plate of this place), switched on">＋ Plate to Cast &amp; Scenes</button>`
@@ -13735,11 +13871,12 @@ function renderIpreview() {
 }
 
 function renderIset() {
-  const im = imgSet(), o = S.opts || {}, open = !!S.isetOpen, still = stillEngine(), vs = P().settings;
+  const im = imgSet(), o = S.opts || {}, open = !!S.isetOpen, still = stillEngine(), vs = P().settings, eng = imgEngine();
   const lcm = im.sampler_kind !== "ksampler";
-  const miss = still ? missingModels(P()) : imageFileRows(true).filter((r) => !r.optional || im.expander || ipics().some((x) => x.expand));
+  const miss = still ? missingModels(P()) : imageFileRows(true).filter((r) => !r.optional || (eng === "h3image" && im.expander) || ipics().some((x) => x.expand));
   $("iset-summary").textContent = open ? "" : miss.length ? `${miss.length} file${miss.length > 1 ? "s" : ""} missing`
     : still ? `video model · ${im.frames || 22} frames · ${im.vmp} MP ${im.vaspect}${im.upscale ? ` · RTX ×${im.scale}` : ""}`
+      : eng === "ideogram" ? `Ideogram 4.6 · ${im.ideo_mp} MP ${im.aspect} · ${im.ideo_steps} steps`
       : `${shortModel(im.model) || "no model"} · ${im.megapixels} MP ${im.aspect} · ${im.steps} steps`;
   store("h3studio.isetOpen", open ? "1" : "0");
   $("iset-chev").textContent = open ? "Hide ▴" : "Show ▾";
@@ -13749,7 +13886,8 @@ function renderIset() {
     quick.hidden = open;
     quick.innerHTML = open ? "" : `<div class="seg seg-sm iseg" role="group" aria-label="Engine">
       <button data-action="iset-engine" data-v="video" aria-pressed="${still}" title="The H3 video model from Settings: a tiny clip, its middle frame saved">Video model</button>
-      <button data-action="iset-engine" data-v="h3image" aria-pressed="${!still}" title="MiniMax-H3-Image">H3-Image</button></div>`;
+      <button data-action="iset-engine" data-v="h3image" aria-pressed="${eng === "h3image"}" title="MiniMax-H3-Image">H3-Image</button>
+      <button data-action="iset-engine" data-v="ideogram" aria-pressed="${eng === "ideogram"}" title="Ideogram 4.6 dev: pictures and edits from the References">Ideogram 4.6</button></div>`;
   }
   const box = $("iset");
   box.hidden = !open;
@@ -13757,7 +13895,8 @@ function renderIset() {
   const engineSeg = `<div class="lbl" style="margin-bottom:12px">Engine
       <div class="seg seg-sm iseg" role="group" aria-label="Engine">
         <button data-action="iset-engine" data-v="video" aria-pressed="${still}" title="The H3 video model from Settings renders a tiny clip; its middle frame is the picture">Video model (still frame)</button>
-        <button data-action="iset-engine" data-v="h3image" aria-pressed="${!still}" title="MiniMax-H3-Image (needs ComfyUI 0.44.0 and its own files)">H3-Image</button>
+        <button data-action="iset-engine" data-v="h3image" aria-pressed="${eng === "h3image"}" title="MiniMax-H3-Image (needs ComfyUI 0.44.0 and its own files)">H3-Image</button>
+        <button data-action="iset-engine" data-v="ideogram" aria-pressed="${eng === "ideogram"}" title="Ideogram 4.6 dev (its own files): text to image, or edits with the References, 12 steps">Ideogram 4.6</button>
       </div></div>`;
   if (still) {
     const ref2 = isRef2vaName(vs.model);
@@ -13785,12 +13924,28 @@ function renderIset() {
     if (r.key === "clip") return `<div class="lbl">${r.label} <span class="muted small">· ${r.note}</span>${r.ok ? "" : ' <span class="missing small">· not found on this machine</span>'}
         <div class="pick"><select data-iset="clip" aria-label="Text encoder">${fileOptions(o.clips, P().settings.clip, "Choose the text encoder…")}</select>${browseBtn("text_encoders", "clip")}</div>${r.ok ? "" : fileLink(r.file, r.key)}</div>`;
     const target = "image_" + r.key;
-    const kind = r.key === "model" ? "diffusion_models" : r.key === "vae" ? "vae" : "text_encoders";
-    const list = r.key === "model" ? o.models : r.key === "vae" ? o.vaes : o.clips;
+    const kind = { models: "diffusion_models", vaes: "vae", clips: "text_encoders", loras: "loras" }[r.kind] || "text_encoders";
+    const list = o[r.kind];
     return `<div class="lbl">${r.label}${r.note ? ` <span class="muted small">· ${r.note}</span>` : ""}${r.ok || (r.optional && !r.value) ? "" : ' <span class="missing small">· not found on this machine</span>'}
-        <div class="pick${r.ok || (r.optional && !r.value) ? "" : " missing-file"}"><select data-iset="${r.key}" aria-label="${r.label}">${fileOptions(list, r.value, r.optional ? "None (Expand prompt off)" : `Choose the ${r.label.toLowerCase()}…`)}</select>${browseBtn(kind, target)}</div>
+        <div class="pick${r.ok || (r.optional && !r.value) ? "" : " missing-file"}"><select data-iset="${r.key}" aria-label="${r.label}">${fileOptions(list, r.value, r.optional ? `None (${r.key === "ideo_lora" ? "Magic Prompt" : "Expand prompt"} off)` : `Choose the ${r.label.toLowerCase()}…`)}</select>${browseBtn(kind, target)}</div>
         ${r.ok || (r.optional && !r.value && r.file && (list || []).some((n) => String(n).replace(/\\/g, "/").endsWith(r.file.name))) ? "" : fileLink(r.file, r.key)}</div>`;
   };
+  if (eng === "ideogram") {
+    box.innerHTML = engineSeg + `<div class="model-files">${rows.map(pick).join("")}</div>
+    <div class="grid3" style="margin-top:0">
+      <label class="lbl">Default size <select data-iset="ideo_mp">${mpList().map((m) => `<option value="${m}"${Number(im.ideo_mp) === m ? " selected" : ""}>${m} MP</option>`).join("")}</select></label>
+      <label class="lbl">Default aspect <select data-iset="aspect">${(o.aspects || ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"]).map((a) => `<option value="${a}"${im.aspect === a ? " selected" : ""}>${a}</option>`).join("")}</select></label>
+      <label class="lbl" title="12: Ideogram 4.6's own setting (no CFG, one pass per step)">Steps <input type="number" min="1" max="100" step="1" data-iset="ideo_steps" value="${im.ideo_steps}"></label>
+      <label class="lbl">Sampler <select data-iset="ideo_sampler">${fileOptions(o.samplers && o.samplers.length ? o.samplers : ["euler"], im.ideo_sampler, "")}</select></label>
+      <label class="lbl" title="Each Reference is scaled to about this many megapixels (Ideogram reads up to about 20 MP of references in all, the picture being edited included)">Reference size <select data-iset="ideo_ref_mp">${[0.5, 1, 2, 4].map((m) => `<option value="${m}"${Number(im.ideo_ref_mp) === m ? " selected" : ""}>${m} MP</option>`).join("")}</select></label>
+      <label class="lbl" title="Older results beyond this are dropped from the list (their files stay in the images folder)">Results kept <input type="number" min="1" max="200" step="1" data-iset="keep" value="${im.keep}"></label>
+      <label class="lbl" title="Upscale this (in the Preview): the factor">Upscale this <select data-iset="scale">${[2, 3, 4].map((x) => `<option value="${x}"${Number(im.scale) === x ? " selected" : ""}>×${x}</option>`).join("")}</select></label>
+      <label class="lbl">RTX quality <select data-iset="quality">${["LOW", "MEDIUM", "HIGH", "ULTRA"].map((q) => `<option${im.quality === q ? " selected" : ""}>${q}</option>`).join("")}</select></label>
+      <label class="lbl" title="${o.ideo_snapback === false ? "Needs a ComfyUI with the Ideogram 4.6 Snapback node" : "Edits: the pixels the edit didn't change are put back from the picture being edited, so repeated edits don't drift"}"><span class="lbl-row"><input type="checkbox" data-iset="ideo_snapback"${im.ideo_snapback !== false ? " checked" : ""}${o.ideo_snapback === false ? " disabled" : ""}> Snapback on edits</span></label>
+    </div>
+    <div class="muted small" style="margin-top:10px">Ideogram 4.6 dev: up to 4096 × 4096 in all (sides 256–8192). An edit keeps the edited picture's shape; the References go in after it. Magic Prompt (per Picture) runs the Qwen3-VL text encoder with its LoRA to write the caption Ideogram reads. The files are gated on Hugging Face: accept the license there first. Its license is non-commercial, or commercial under US$1M yearly revenue, and covers what it makes.</div>`;
+    return;
+  }
   box.innerHTML = engineSeg + `<div class="model-files">${rows.map(pick).join("")}</div>
     <div class="grid3" style="margin-top:0">
       <label class="lbl" title="Upscale this (in the Preview): the factor">Upscale this <select data-iset="scale">${[2, 3, 4].map((x) => `<option value="${x}"${Number(im.scale) === x ? " selected" : ""}>×${x}</option>`).join("")}</select></label>
@@ -13836,7 +13991,7 @@ function newPicture(after, props) {
 function ipicRender(pic, n = null, reroll = false) {
   if (setupGuard()) return;
   if (!picReady(pic)) { toast("Write the Picture's prompt first."); return; }
-  if (!engineOk()) { toast(stillEngine() ? "Update ComfyUI: it has no MiniMax H3 Reference to Video node." : "The H3-Image engine needs ComfyUI 0.44.0 or later."); return; }
+  if (!engineOk()) { toast(engineFix()); return; }
   const count = n || pic.count || 1;
   const specs = [];
   for (let k = 0; k < count; k++) {
@@ -14003,19 +14158,22 @@ function imageOpts(sp, job) {
   const seed = Number.isFinite(Number(sp.seed)) && sp.seed >= 0 ? Number(sp.seed) : Math.floor(Math.random() * (SEED_MAX + 1));
   const n = ipicNum(pic);
   const still = stillEngine();
-  const item = { text: pic.text, expand: !still && !!pic.expand && !!im.expander, engine: still ? "video" : "h3image",
+  const eng = imgEngine();
+  const item = { text: pic.text, expand: !still && !!pic.expand && !!(eng === "ideogram" ? im.ideo_lora : im.expander), engine: eng,
     edit: pic.edit ? { image: pic.edit.image, subfolder: pic.edit.subfolder, type: pic.edit.type, width: pic.edit.width || 0, height: pic.edit.height || 0, label: pic.edit.label } : null,
     refs: refs.map((x) => ({ image: x.image, subfolder: x.subfolder, type: x.type, label: x.label, desc: x.desc || "" })),
     megapixels: sz.mp, aspect: sz.aspect || picAspect(pic), seed, steps: picSteps(pic),
     name: `pic${n}${pic.title ? "_" + slugTitle(pic.title) : ""}` };
   if (picRegions(pic).length) Object.assign(item, { regions: picRegions(pic).map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h, note: r.note })), region_mode: pic.region_mode });
+  if (eng === "ideogram") item.snapback = im.ideo_snapback !== false;
   if (still) Object.assign(item, { frames: Number(im.frames) || 22, upscale: !!im.upscale, scale: Number(im.scale) || 2, quality: im.quality || "ULTRA" },
     im.tail ? { tail: im.tail } : {});
   const nb = picRegions(pic).length;
   const what = pic.edit ? `editing ${pic.edit.label || pic.edit.image}${nb ? ` · ${nb} box${nb > 1 ? "es" : ""} (${pic.region_mode === "zoom" ? "zoom in" : "paste back"})` : ""}` : refs.length ? `${refs.length} reference${refs.length > 1 ? "s" : ""}` : "no references";
   return { kind: "image", image: item, label: `Picture ${n}${pic.title ? " · " + pic.title : ""} · ${sz.mp} MP${sz.aspect ? " " + sz.aspect : ""}`,
-    note: `${what} · seed ${seed}${item.expand ? " · expanded prompt" : ""}`,
-    extra: { pic: pic.id, seed, text: pic.text, refs: refs.map((x) => x.label || x.image), edit: pic.edit ? (pic.edit.label || pic.edit.image) : "", expand: item.expand },
+    note: `${what} · seed ${seed}${item.expand ? (eng === "ideogram" ? " · Magic Prompt" : " · expanded prompt") : ""}${eng === "ideogram" ? " · Ideogram 4.6" : ""}`,
+    extra: { pic: pic.id, seed, text: pic.text, refs: refs.map((x) => x.label || x.image), edit: pic.edit ? (pic.edit.label || pic.edit.image) : "", expand: item.expand,
+      orig: pic.edit ? { filename: pic.edit.image, subfolder: pic.edit.subfolder || "", type: pic.edit.type || "input" } : null },
     onDone: () => {} };
 }
 function imageDone(b, outputs) {
@@ -14027,9 +14185,10 @@ function imageDone(b, outputs) {
   const x = b.extra || {};
   pic.results.unshift({ filename: file.filename, subfolder: file.subfolder || "", type: file.type || "output", seed: x.seed ?? null,
     width: b.built.width || (pic.edit && pic.edit.width) || null, height: b.built.height || (pic.edit && pic.edit.height) || null,
-    made: Date.now(), prompt: x.text || "", refs: x.refs || [], edit: x.edit || "", expanded: !!x.expand });
+    made: Date.now(), prompt: x.text || "", refs: x.refs || [], edit: x.edit || "", expanded: !!x.expand, orig: x.orig || null });
   pic.results = pic.results.slice(0, Math.max(1, imgSet().keep || 20));
   pic.current = 0;
+  pic.showEdit = false;
   IMG.pic = pic.id;
   scheduleSave();
   if (pic.plate) toast(`Clean plate made: ${file.filename}`, { label: `＋ To Cast & Scenes as ${pic.plate.label}`, fn: () => plateToCast(pic, pic.results[0]) });
@@ -14062,6 +14221,16 @@ async function irefAddFiles(fileList) {
   commit();
   if (failed.length) toast("Couldn't upload " + failed.join("; "));
 }
+/** 0.35.0: the Picture a picture dropped on the Preview goes to: the one shown, unless it already has
+ *  text-to-image results (then a new Picture after it, so those keep their meaning). */
+function previewDropPic() {
+  if (setupGuard()) return null;
+  const cur = ipicById(IMG.pic) || ipicCurrent().pic;
+  if (cur && (cur.edit || !cur.results.length)) return cur;
+  const pic = newPicture(cur);
+  commit();
+  return pic;
+}
 async function ipicEditFiles(id, fileList) {
   const pic = ipicById(id);
   const f = [...fileList].find(isImageFile);
@@ -14072,6 +14241,7 @@ async function ipicEditFiles(id, fileList) {
     const dims = await imageDims(viewURL({ filename: info.name, subfolder: info.subfolder, type: "input" }));
     pic.edit = { image: info.name, subfolder: info.subfolder, type: "input", label: f.name.replace(/\.[a-z0-9]+$/i, ""), width: dims[0], height: dims[1] };
     pic.regions = [];                       // 0.25.0: boxes belong to the picture they were drawn on
+    pic.showEdit = true; IMG.pic = pic.id;  // 0.35.0: the Preview shows it until a result comes back
     commit();
   } catch (e) { toast("Couldn't upload it: " + e.message); }
 }
@@ -14087,6 +14257,7 @@ function ipicSetEdit(pic, item, label) {
   pic.edit = { image: item.filename, subfolder: item.subfolder || "", type: item.type || "output", label: label || item.filename.replace(/\.[a-z0-9]+$/i, ""),
     width: item.width || null, height: item.height || null };
   pic.regions = [];                         // 0.25.0
+  pic.showEdit = true; IMG.pic = pic.id;    // 0.35.0
   commit();
   if (!pic.edit.width) imageDims(viewURL({ filename: pic.edit.image, subfolder: pic.edit.subfolder, type: pic.edit.type }) + "&preview=webp;10").then(([w, h]) => {
     if (pic.edit && pic.edit.image === item.filename && w) { pic.edit.width = w; pic.edit.height = h; commit(); }
@@ -14135,7 +14306,8 @@ async function imagesAction(a, el, e) {
     case "ipic-fold": if (pic) { pic.folded = !pic.folded; commit(); } return;
     case "ipic-fold-all": { const all = ipics().length && ipics().every((x) => x.folded); ipics().forEach((x) => { x.folded = !all; }); commit(); return; }
     case "iset-sampler": imgSet().sampler_kind = el.dataset.v === "ksampler" ? "ksampler" : "lcm"; commit(); return;
-    case "iset-engine": imgSet().engine = el.dataset.v === "h3image" ? "h3image" : "video"; commit(); return;
+    case "iset-lora-on": { const l = (iloraList() || [])[+el.dataset.i]; if (l) { l.on = !l.on; commit(); } return; }
+    case "iset-engine": imgSet().engine = ENGINES.includes(el.dataset.v) ? el.dataset.v : "video"; commit(); return;
     case "iset-dl": dlStart(el.dataset.key); return;
     case "iset-dl-stop": dlStart(el.dataset.key, true); return;
     case "ipic-add": if (setupGuard()) return; newPicture(null); commit(); setTimeout(() => { const ta = document.querySelector(`[data-ipic="text"][data-id="${IMG.pic}"]`); if (ta) ta.focus(); }, 0); return;
@@ -14171,8 +14343,10 @@ async function imagesAction(a, el, e) {
       toast(`Picture ${ipicNum(pic)} keeps seed ${pic.seed}. Change its prompt or references and render: it uses the same seed.`);
       return;
     }
-    case "ipic-pick": if (pic) { pic.current = Number(el.dataset.i) || 0; IMG.pic = pic.id; commit(); } return;
-    case "ipic-step": if (cur.pic) { cur.pic.current = Math.max(0, Math.min(cur.pic.results.length - 1, cur.pic.current + Number(el.dataset.dir))); commit(); } return;
+    case "ipic-pick": if (pic) { pic.current = Number(el.dataset.i) || 0; pic.showEdit = false; IMG.pic = pic.id; commit(); } return;
+    case "ires-cmp": IMG.cmp = el.dataset.v === "slider" ? "slider" : "hold"; store("h3studio.icmp", IMG.cmp); renderIpreview(); return;
+    case "ipic-working": if (cur.pic && cur.pic.edit) { cur.pic.showEdit = !cur.pic.showEdit; renderIpreview(); } return;
+    case "ipic-step": if (cur.pic) { cur.pic.showEdit = false; cur.pic.current = Math.max(0, Math.min(cur.pic.results.length - 1, cur.pic.current + Number(el.dataset.dir))); commit(); } return;
     case "ipic-edit-clear": if (pic) { pic.edit = null; pic.regions = []; commit(); } return;
     case "ipic-regions": if (pic && pic.edit) openRegions(pic); return;     // 0.25.0
     case "ipic-edit-pick": if (pic) pickEditPicture(pic); return;
@@ -14254,7 +14428,19 @@ function imagesChange(el) {
     else if (k === "sampler") im.sampler = v || "euler";
     else if (k === "scheduler") im.scheduler = v || "simple";
     else if (k === "keep") im.keep = num(1, 200, 20, true);
-    else if (k === "engine") im.engine = v === "h3image" ? "h3image" : "video";
+    else if (k === "engine") im.engine = ENGINES.includes(v) ? v : "video";
+    else if (k === "lora" || k === "lora_strength") {             // 0.36.0
+      const l = (iloraList() || [])[+el.dataset.i];
+      if (!l) return;
+      if (k === "lora") l.name = v || "";
+      else l.strength = num(-2, 2, 1);
+    }
+    else if (["ideo_model", "ideo_clip", "ideo_lora", "ideo_vae"].includes(k)) im[k] = v || "";
+    else if (k === "ideo_mp") im.ideo_mp = num(0.25, 16.7, 4);
+    else if (k === "ideo_steps") im.ideo_steps = num(1, 100, 12, true);
+    else if (k === "ideo_sampler") im.ideo_sampler = v || "euler";
+    else if (k === "ideo_snapback") im.ideo_snapback = !!el.checked;
+    else if (k === "ideo_ref_mp") im.ideo_ref_mp = num(0.1, 4, 1);
     else if (k === "frames") im.frames = [5, 22, 39].includes(Number(v)) ? Number(v) : 22;
     else if (k === "tail") im.tail = v.trim();
     else if (k === "style_line") im.style_line = v.trim();
@@ -14299,6 +14485,8 @@ function imagesDropTarget(e) {
   if (!imagesOn()) return null;
   const edit = e.target.closest("[data-iedit]");
   if (edit) return { zone: "iedit", el: edit, id: edit.dataset.iedit };
+  const prev = e.target.closest("#ipreview-panel");           // 0.35.0: the Preview takes the picture to edit
+  if (prev) return { zone: "ipreview", el: prev, id: null };
   const refs = e.target.closest("#irefs-panel");
   if (refs) return { zone: "irefs", el: refs.querySelector("[data-iref-drop]") || refs, id: null };
   return null;
@@ -14338,6 +14526,8 @@ function odropTarget(e) {
   if (!P() || !e.target.closest) return null;
   const edit = e.target.closest("[data-iedit]");
   if (edit && imagesOn()) return { zone: "iedit", el: edit, id: edit.dataset.iedit };
+  const prev = e.target.closest("#ipreview-panel");
+  if (prev && imagesOn()) return { zone: "ipreview", el: prev, id: null };
   const refs = e.target.closest("#irefs-panel");
   if (refs && imagesOn()) return { zone: "irefs", el: refs.querySelector("[data-iref-drop]") || refs };
   const cast = e.target.closest("#cast-panel");
@@ -14388,6 +14578,7 @@ document.addEventListener("drop", (e) => {
   if (item.kind !== "image") { toast("Only pictures can be dropped here; videos go on the Cast & Scenes panel as a video card from the input folder."); return; }
   if (t.zone === "irefs") irefAddOutput(item);
   else if (t.zone === "iedit") { const pic = ipicById(t.id); if (pic) ipicSetEdit(pic, item); }
+  else if (t.zone === "ipreview") { const pic = previewDropPic(); if (pic) ipicSetEdit(pic, item); }
   else if (t.zone === "cast") adoptIntoCast(item, t.id);
 });
 
@@ -14485,6 +14676,307 @@ document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === "O" || e.key === "o")) { e.preventDefault(); toggleOutputs(); }
 });
 // the mode and the drawer come back as they were left in this browser
+
+// ---------------------------------------------------------------------------
+// 0.37.0: the Upscale tab: videos or pictures (dropped, chosen, or a folder on the ComfyUI computer)
+// upscaled with RTX Video Super Resolution or RelayVSR, through the Queue. A video goes in parts
+// (each part's frames are held in RAM), joined afterwards with its sound, into
+// output/longshot/<project>/Upscaled/. Pictures (or a video as frames) are saved there as PNGs.
+const UP_VIDEO_RE = /\.(mp4|mov|webm|mkv|m4v|avi)$/i;
+const UP = (() => {
+  let d = {};
+  try { d = JSON.parse(store("h3studio.upscale") || "{}") || {}; } catch (e) { d = {}; }
+  const set = Object.assign({ method: "rtx", scale: 2, rscale: 2, quality: "ULTRA", detail: 0.4, out: "video", sound: true,
+    svscale: 2, svmodel: "", svvae: "", svcolor: "lab", vmult: 2, vmodel: "" }, d.set || {});
+  const items = (Array.isArray(d.items) ? d.items : []).filter((x) => x && x.name).map((x) =>
+    Object.assign(x, x.status === "queued" || x.status === "working" ? { status: "ready", parts: null } : {}));
+  return { set, items };
+})();
+function upSave() { try { store("h3studio.upscale", JSON.stringify({ set: UP.set, items: UP.items.slice(-300) })); } catch (e) { /* full */ } }
+const upItem = (id) => UP.items.find((x) => x.id === id) || null;
+const upRelayOk = () => !S.opts || !S.opts.nodes || S.opts.nodes.RelayVSRConditioning !== false;
+function upScale() {
+  if (UP.set.method === "relay") return Number(UP.set.rscale) === 4 ? 4 : 2;
+  if (UP.set.method === "seedvr") return Number(UP.set.svscale) || 2;
+  if (UP.set.method === "vfi") return Math.max(2, Math.min(8, Number(UP.set.vmult) || 2));
+  return Number(UP.set.scale) || 2;
+}
+function upSuffix() { return UP.set.method === "vfi" ? `-${upScale()}xFPS` : UP.set.method === "relay" ? `-VSR${upScale()}x` : UP.set.method === "seedvr" ? `-SVR${upScale()}x` : `-RTX${upScale()}x`; }
+const UP_NAMES = { rtx: "RTX Super Resolution", relay: "RelayVSR", seedvr: "SeedVR2", vfi: "Frame interpolation" };
+const upVfiOk = () => !S.opts || !S.opts.nodes || S.opts.nodes.FrameInterpolate !== false;
+/** 0.38.1: the frame interpolation model: the chosen one, else FILM if there, else the first there, else FILM (to download). */
+function upVfiModel() {
+  const list = (S.opts || {}).vfi_models || [], film = ((S.opts || {}).image_files || {}).vfi_model || {};
+  return UP.set.vmodel && list.includes(UP.set.vmodel) ? UP.set.vmodel : list.find((n) => /film/i.test(n)) || list[0] || film.name || "film_net_fp16.safetensors";
+}
+const upSeedOk = () => !S.opts || !S.opts.nodes || S.opts.nodes.SeedVR2Conditioning !== false;
+/** 0.38.0: SeedVR2's model and VAE: the chosen files, else the first SeedVR2 file found, else the template's. */
+function upSeedFiles() {
+  const o = S.opts || {}, f = o.image_files || {};
+  const pick = (own, list, re, dflt) => (own && (list || []).includes(own) ? own : "") || (list || []).find((n) => re.test(n)) || own || dflt;
+  return { model: pick(UP.set.svmodel, o.models, /seedvr/i, (f.seedvr_model || {}).name),
+    vae: pick(UP.set.svvae, o.vaes, /seedvr|ema_vae/i, (f.seedvr_vae || {}).name) };
+}
+/** 0.38.2: every file, the likely SeedVR2 ones first (any model can be picked). */
+function upSeedList(list, re) {
+  list = list || [];
+  return list.filter((n) => re.test(n)).concat(list.filter((n) => !re.test(n)));
+}
+/** 0.37.2: the RelayVSR files the chosen factor needs (x2: the Video side's own choice, if set), missing ones only. */
+function upRelayMissing() {
+  if (UP.set.method === "vfi") return ((S.opts || {}).vfi_models || []).length ? [] : ["vfi_model"];
+  if (UP.set.method === "seedvr") {
+    const o = S.opts || {}, sv = upSeedFiles(), out = [];
+    if (o.models && !matchModel(sv.model, o.models)) out.push("seedvr_model");
+    if (o.vaes && !matchModel(sv.vae, o.vaes)) out.push("seedvr_vae");
+    return out;
+  }
+  if (UP.set.method !== "relay") return [];
+  const o = S.opts || {}, files = o.image_files || {}, s = P().settings, four = upScale() === 4;
+  const rows = four ? [["relay4_model", "models"], ["relay4_vae", "vaes"]]
+    : [["relay2_model", "models", s.relay_model], ["relay2_vae", "vaes", s.relay_vae]];
+  return rows.filter(([key, kind, own]) => files[key] && !matchModel(own || files[key].name, o[kind])).map(([key]) => key);
+}
+/** Frames per part: what fits comfortably in RAM (the input; with RelayVSR or frames out, the upscaled
+ *  frames too). RelayVSR parts are whole runs of its 15-frame keyframe beat. */
+function upPartFrames(it) {
+  const w = it.width || 1920, h = it.height || 1080, sc = upScale();
+  const heavy = UP.set.method !== "rtx" || UP.set.out === "images";
+  const bytes = UP.set.method === "vfi" ? w * h * 12 * (1 + sc)        // vfi: the frames, and sc times as many out
+    : w * h * 12 * (heavy ? 1 + sc * sc * (UP.set.method === "seedvr" ? 3 : 1) : 1);
+  let n = Math.floor((heavy ? 5e9 : 4e9) / bytes);
+  n = Math.max(30, Math.min(UP.set.method === "relay" ? 450 : 720, n));
+  return UP.set.method === "relay" ? Math.max(30, Math.floor(n / 15) * 15) : n;
+}
+
+async function upAddFiles(fileList) {
+  if (setupGuard()) return;
+  const files = [...(fileList || [])].filter((f) => UP_VIDEO_RE.test(f.name) || IMAGE_RE.test(f.name));
+  if (!files.length) { toast("Drop videos (mp4, mov, webm, mkv) or pictures."); return; }
+  for (const f of files) {
+    const video = UP_VIDEO_RE.test(f.name);
+    const it = { id: uid("u"), label: f.name, name: "", subfolder: "", kind: video ? "video" : "image", status: "uploading" };
+    UP.items.push(it);
+    renderUpscale();
+    try {
+      const info = await uploadFile(f, video ? "video" : "images");
+      Object.assign(it, { name: info.name, subfolder: info.subfolder, status: "ready" });
+      if (video) await upProbe(it);
+    } catch (e) { Object.assign(it, { status: "error", error: e.message }); }
+    upSave();
+    renderUpscale();
+  }
+}
+async function upProbe(it) {
+  try {
+    const q = new URLSearchParams({ name: it.name, subfolder: it.subfolder || "" });
+    upInfo(it, await api("/longshot/probe?" + q.toString()));
+  } catch (e) { Object.assign(it, { status: "error", error: "Couldn't read the video: " + e.message }); }
+}
+function upInfo(it, info) {
+  info = info || {};
+  Object.assign(it, { width: info.width || null, height: info.height || null, fps: info.fps || 24, duration: info.duration || 0 });
+  // rounded down: a last part that starts past the real end would find no frames
+  it.frames = Math.max(1, Math.floor((it.duration || 0) * (it.fps || 24) - 0.5));
+  if (!it.duration) Object.assign(it, { status: "error", error: "Couldn't read the video's length." });
+}
+async function upLoadFolder() {
+  if (setupGuard()) return;
+  let folder = ($("up-folder").value || "").trim();
+  if (!folder) {                       // 0.37.1: empty: the system's folder window (on the ComfyUI computer)
+    if (!S.local) { toast("Type the path of a folder on the ComfyUI computer."); return; }
+    toast("Choose the folder in the window that opened (it may be behind the browser).");
+    try { folder = (await api("/longshot/pick-folder", { method: "POST", body: {} })).folder || ""; }
+    catch (e) { toast(e.message); return; }
+    if (!folder) return;
+    $("up-folder").value = folder;
+  }
+  let got;
+  try { got = await api("/longshot/upscale/stage", { method: "POST", body: { folder } }); }
+  catch (e) { toast(e.message); return; }
+  if (!got.files.length) { toast("No videos or pictures in that folder (its subfolders aren't read)."); return; }
+  for (const f of got.files) {
+    if (UP.items.some((x) => x.name === f.name && x.subfolder === f.subfolder && x.status !== "done")) continue;
+    const it = { id: uid("u"), label: f.name, name: f.name, subfolder: f.subfolder, kind: f.kind, status: "ready", source: f.source };
+    if (f.kind === "video") upInfo(it, f.info);
+    UP.items.push(it);
+  }
+  store("h3studio.upfolder", folder);
+  upSave();
+  renderUpscale();
+  toast(`Added ${got.files.length} file${got.files.length === 1 ? "" : "s"} from ${got.folder}.`);
+}
+
+function upQueue(ids) {
+  if (setupGuard()) return;
+  if (UP.set.method === "rtx" && !upOk()) { toast("RTX Super Resolution needs ComfyUI-NVIDIA-RTX-VSR-Pro."); return; }
+  if (UP.set.method === "relay" && !upRelayOk()) { toast("RelayVSR needs ComfyUI 0.45.0 or later."); return; }
+  if (UP.set.method === "vfi" && !upVfiOk()) { toast("Frame interpolation needs a ComfyUI with its native nodes (update ComfyUI)."); return; }
+  if (UP.set.method === "seedvr" && !upSeedOk()) { toast("SeedVR2 needs a ComfyUI with its native nodes (update ComfyUI)."); return; }
+  if (upRelayMissing().length) { toast(`${UP_NAMES[UP.set.method]} ×${upScale()} needs its model files: download them from the Upscale panel first.`); return; }
+  const specs = [];
+  for (const it of UP.items.filter((x) => ids.includes(x.id) && (x.status === "ready" || x.status === "done" || x.status === "error") && x.name)) {
+    if (UP.set.method === "vfi" && it.kind !== "video") continue;          // frame interpolation: videos only
+    const video = it.kind === "video", asVideo = video && UP.set.out === "video";
+    const per = video ? upPartFrames(it) : 1, n = video ? Math.max(1, Math.ceil(it.frames / per)) : 1;
+    // the settings this file is upscaled with, fixed now (changing them doesn't touch queued files)
+    it.job = { method: UP.set.method, scale: upScale(), quality: UP.set.quality, detail: Number(UP.set.detail), out: video ? UP.set.out : "images",
+      sound: UP.set.sound !== false, per, n, suffix: upSuffix(), sv: Object.assign(upSeedFiles(), { color: UP.set.svcolor }), vmodel: upVfiModel() };
+    Object.assign(it, { status: "queued", error: "", parts: asVideo ? { chunks: [], audios: [] } : null, done: 0, result: null });
+    for (let k = 0; k < n; k++) specs.push({ type: "upscale", target: it.id, chunk: k, chunks: n, what: it.label });
+  }
+  if (!specs.length) { toast("Nothing ready to upscale."); return; }
+  upSave();
+  enqueue(specs, 1, true);
+  renderUpscale();
+}
+function upscaleOpts(sp) {
+  const it = upItem(sp.target);
+  if (!it || !it.job) { S.error = "That file was removed from the Upscale list."; return null; }
+  const j = it.job, video = it.kind === "video";
+  const stem = (it.label || it.name).replace(/\.[a-z0-9]+$/i, "");
+  const item = { name: it.name, subfolder: it.subfolder, kind: it.kind, method: j.method, scale: j.scale, quality: j.quality,
+    detail: j.detail, out: j.out, stem, chunk: sp.chunk };
+  if (j.method === "seedvr" && j.sv) Object.assign(item, { model: j.sv.model, vae: j.sv.vae, color: j.sv.color, seed: 42 });
+  if (j.method === "vfi") item.model = j.vmodel;
+  if (video) Object.assign(item, { fps: it.fps || 24, start: sp.chunk * j.per, length: Math.min(j.per, it.frames - sp.chunk * j.per),
+    width: it.width || 0, height: it.height || 0 });       // 0.38.3: past 4096 px it encodes with libx264
+  it.status = "working";
+  renderUpscale();
+  return { kind: "upscale", upscale: item,
+    label: `Upscale · ${it.label}${sp.chunks > 1 ? ` · part ${sp.chunk + 1}/${sp.chunks}` : ""}`,
+    note: `${j.method === "vfi" ? `Frame interpolation ×${j.scale}` : j.method === "seedvr" ? `SeedVR2 ×${j.scale}` : j.method === "relay" ? `RelayVSR ×${j.scale}` : `RTX Super Resolution ×${j.scale} ${j.quality}`}${video ? (j.out === "video" ? "" : " · as frames") : ""}`,
+    extra: { up: it.id, chunk: sp.chunk, chunks: sp.chunks, slug: P().slug }, onDone: () => {} };
+}
+async function upscaleDone(b, outputs) {
+  const it = upItem(b.extra.up), nd = b.built.nodes || {};
+  if (!it) return;
+  it.done = (it.done || 0) + 1;
+  if (nd.save) {
+    const imgs = (outputs[nd.save] || {}).images || [];
+    if (imgs.length) it.result = Object.assign({}, imgs[0], { count: ((it.result && it.result.count) || 0) + imgs.length });
+  } else {
+    const v = ((outputs[nd.up] || {}).chunk_video || [])[0], a = ((outputs[nd.wav] || {}).longshot_audio || [])[0];
+    if (!v) { Object.assign(it, { status: "error", error: "A part saved no file." }); upSave(); renderUpscale(); return; }
+    it.parts = it.parts || { chunks: [], audios: [] };
+    it.parts.chunks[b.extra.chunk] = v;
+    if (a) it.parts.audios[b.extra.chunk] = a;
+  }
+  if (it.done < b.extra.chunks) { upSave(); renderUpscale(); return; }
+  if (it.parts) {
+    try {
+      it.result = await api("/longshot/upscale/finish", { method: "POST", body: { project: b.extra.slug, name: (it.label || it.name).replace(/\.[a-z0-9]+$/i, "") + it.job.suffix,
+        chunks: it.parts.chunks, audios: it.parts.audios.filter(Boolean).length === it.parts.chunks.length ? it.parts.audios : [], sound: it.job.sound,
+        source: { name: it.name, subfolder: it.subfolder } } });
+    } catch (e) { Object.assign(it, { status: "error", error: "Joining the parts failed: " + e.message }); upSave(); renderUpscale(); return; }
+    it.parts = null;
+  }
+  it.status = "done";
+  upSave();
+  renderUpscale();
+  if (!UP.items.some((x) => x.status === "queued" || x.status === "working"))
+    toast("Upscaling finished.", S.local ? { label: "Open folder", fn: () => api("/longshot/open-folder", { method: "POST",
+      body: { which: "output", project: P().slug, subfolder: `longshot/${P().slug}/Upscaled` } }).catch((e) => toast(e.message)) } : undefined);
+}
+
+function renderUpscale() {
+  if (!$("upscale-main") || !upscaleOn()) return;
+  const set = UP.set, o = S.opts || {};
+  const fmt = (it) => it.kind === "video"
+    ? `${it.width && it.height ? `${it.width}×${it.height} · ` : ""}${it.duration ? `${it.duration.toFixed(1)} s · ${Math.round(it.fps || 24)} fps` : "video"}`
+    : "picture";
+  const outSize = (it) => UP.set.method === "vfi" ? (it.kind === "video" ? ` → ${Math.round((it.fps || 24) * upScale())} fps` : " · skipped (videos only)")
+    : it.width && it.height ? ` → ${Math.round(it.width * upScale())}×${Math.round(it.height * upScale())}` : "";
+  const state = (it) => it.status === "uploading" ? "uploading…" : it.status === "queued" ? "queued" : it.status === "working"
+    ? `working${it.job && it.job.n > 1 ? ` · part ${Math.min((it.done || 0) + 1, it.job.n)}/${it.job.n}` : ""}…`
+    : it.status === "done" ? "done" : it.status === "error" ? "failed" : "ready";
+  const setHTML = (id, html) => {
+    const el = $(id);
+    if (el.__h === html) return;
+    const sc = el.querySelector(".up-rows"), top = sc ? sc.scrollTop : 0;   // 0.37.4: keep the list's scroll
+    el.__h = html; el.innerHTML = html;
+    const nu = el.querySelector(".up-rows");
+    if (nu && top) nu.scrollTop = top;
+  };
+  setHTML("up-list", UP.items.length ? `<div class="up-rows">${UP.items.map((it) => `<div class="up-row st-${esc(it.status)}">
+      <div class="up-main"><div class="up-name" title="${esc(it.source || it.label)}">${esc(it.label)}</div>
+        <div class="muted small">${esc(fmt(it))}${esc(outSize(it))}${it.error ? ` · <span class="missing">${esc(it.error)}</span>` : ""}</div></div>
+      <span class="up-state small">${esc(state(it))}</span>
+      ${it.status === "done" && it.result ? `<a class="ghost sm" href="${esc(viewURL(it.result))}" target="_blank" rel="noopener" title="Open ${esc(it.result.filename)}${it.result.count > 1 ? ` (first of ${it.result.count} frames)` : ""}">↗</a>` : ""}
+      ${it.status === "ready" || it.status === "done" || it.status === "error" ? `<button class="ghost sm" data-action="up-one" data-id="${esc(it.id)}" title="Upscale this file with the settings on the right">▶</button>` : ""}
+      <button class="icon x" data-action="up-del" data-id="${esc(it.id)}" title="Remove from the list (files stay)" aria-label="Remove"${it.status === "queued" || it.status === "working" ? " disabled" : ""}>${CROSS}</button>
+    </div>`).join("")}</div>`
+    : `<div class="up-empty muted">Drop videos or pictures here, use ＋ Files, or load a folder.<br><span class="small">Upscaled files go to <code>output/longshot/${esc(P().slug)}/Upscaled/</code>.</span></div>`);
+  const ready = UP.items.filter((x) => x.status === "ready").length, done = UP.items.filter((x) => x.status === "done").length;
+  $("upfiles-summary").textContent = UP.items.length ? `${UP.items.length} file${UP.items.length === 1 ? "" : "s"} · ${ready} ready${done ? ` · ${done} done` : ""}` : "";
+  if (!$("up-folder").value) $("up-folder").value = store("h3studio.upfolder") || "";
+  const relay = set.method === "relay", seed = set.method === "seedvr", vfi = set.method === "vfi";
+  const videos = UP.items.some((x) => x.kind === "video");
+  $("upset-summary").textContent = vfi ? `Frame interpolation ×${upScale()}` : seed ? `SeedVR2 ×${upScale()}` : relay ? `RelayVSR ×${upScale()}` : `RTX ×${upScale()} ${set.quality}`;
+  setHTML("upset", `
+    <div class="lbl">Method</div>
+    <div class="seg seg-sm up-method" role="group" aria-label="Method" style="margin:4px 0 12px">
+      <button data-action="up-set" data-k="method" data-v="rtx" aria-pressed="${set.method === "rtx"}" title="NVIDIA RTX Video Super Resolution: fast, any factor up to ×4"${upOk() ? "" : " disabled"}>RTX Super Resolution</button>
+      <button data-action="up-set" data-k="method" data-v="relay" aria-pressed="${relay}" title="RelayVSR (Wan 2.2 based): sharper, slower, ×2 or ×4"${upRelayOk() ? "" : " disabled"}>RelayVSR</button>
+      <button data-action="up-set" data-k="method" data-v="seedvr" aria-pressed="${seed}" title="SeedVR2 (ComfyUI native): one-step restoration and upscaling, any factor up to ×4; the heaviest on memory"${upSeedOk() ? "" : " disabled"}>SeedVR2</button>
+      <button data-action="up-set" data-k="method" data-v="vfi" aria-pressed="${vfi}" title="Frame interpolation (ComfyUI native FILM / RIFE): ×2 the frames (or more) at the same size and length, for smoother motion; videos only"${upVfiOk() ? "" : " disabled"}>Frame interpolation</button>
+    </div>
+    <div class="grid3" style="margin-top:0">
+      ${vfi ? `<label class="lbl" title="×2 doubles the frames (24 fps becomes 48), keeping the size and length">Frames <select data-up="vmult">${[2, 3, 4].map((x) => `<option value="${x}"${upScale() === x ? " selected" : ""}>×${x}</option>`).join("")}</select></label>
+        <label class="lbl" title="FILM or RIFE, from models/frame_interpolation">Model <select data-up="vmodel">${fileOptions((o.vfi_models || []), upVfiModel(), "")}</select></label>`
+      : seed ? `<label class="lbl">Upscale <select data-up="svscale">${[1.5, 2, 3, 4].map((x) => `<option value="${x}"${upScale() === x ? " selected" : ""}>×${x}</option>`).join("")}</select></label>
+        <label class="lbl" title="Match the result's colours to the input: lab is the most faithful">Colour match <select data-up="svcolor">${["lab", "wavelet", "adain", "none"].map((c) => `<option${set.svcolor === c ? " selected" : ""}>${c}</option>`).join("")}</select></label>
+        <label class="lbl" title="SeedVR2 model: 3B or 7B, int8 or fp16 (files in models/SEEDVR2 are listed too)">Model <select data-up="svmodel">${fileOptions(upSeedList(o.models, /seedvr/i), upSeedFiles().model, "")}</select></label>
+        <label class="lbl">VAE <select data-up="svvae">${fileOptions(upSeedList(o.vaes, /seedvr|ema_vae/i), upSeedFiles().vae, "")}</select></label>`
+      : relay ? `<label class="lbl" title="×4 uses RelayVSR's own x4 model and VAE (switched on their own)">Upscale <select data-up="rscale">${[2, 4].map((x) => `<option value="${x}"${upScale() === x ? " selected" : ""}>×${x}</option>`).join("")}</select></label>
+        <label class="lbl" title="0.4 hides RelayVSR's keyframe beat; higher is sharper">Detail <input type="number" min="0" max="4" step="0.05" data-up="detail" value="${esc(set.detail)}"></label>`
+      : `<label class="lbl">Upscale <select data-up="scale">${[1.5, 2, 3, 4].map((x) => `<option value="${x}"${upScale() === x ? " selected" : ""}>×${x}</option>`).join("")}</select></label>
+        <label class="lbl">Quality <select data-up="quality">${["LOW", "MEDIUM", "HIGH", "ULTRA"].map((q) => `<option${set.quality === q ? " selected" : ""}>${q}</option>`).join("")}</select></label>`}
+      <label class="lbl" title="Videos only: one video file with its sound, or every frame as a PNG">Videos out as <select data-up="out"><option value="video"${set.out === "video" ? " selected" : ""}>Video</option><option value="images"${set.out === "images" ? " selected" : ""}>Frames (PNG)</option></select></label>
+      ${set.out === "video" ? `<label class="lbl" title="Keep each video's sound"><span class="lbl-row"><input type="checkbox" data-up="sound"${set.sound !== false ? " checked" : ""}> Keep the sound</span></label>` : ""}
+    </div>
+    ${(relay || seed || vfi) && upRelayMissing().length ? `<div class="model-files" style="margin-top:10px"><div class="missing small">${UP_NAMES[set.method]} ×${upScale()} needs ${upRelayMissing().length === 1 ? "this file" : "these files"}:</div>${upRelayMissing().map((k) => `<div>${fileLink((o.image_files || {})[k], k)}</div>`).join("")}</div>` : ""}
+    <div class="muted small" style="margin-top:10px">${vfi ? "Frame interpolation adds in-between frames: the same size and length, at ×2 (or more) the frame rate, for smoother motion. Videos only (pictures in the list are skipped); it keeps the original sound." : seed ? "SeedVR2 restores as it upscales (it can clean up noise and compression), and is the heaviest of the three on memory: long videos go in short parts, joined afterwards." : relay ? "RelayVSR is made for video; for pictures, RTX usually does better. Long videos go in parts of a few seconds (each held in RAM) and are joined afterwards." : "Long videos go in parts (each held in RAM) and are joined afterwards, with their sound."} Pictures are saved as PNG.</div>
+    <div class="row" style="margin-top:14px;gap:8px;display:flex;flex-wrap:wrap">
+      <button class="primary" data-action="up-all"${ready ? "" : " disabled"}>▶ Upscale ${ready ? `${ready} file${ready === 1 ? "" : "s"}` : "all"}</button>
+      ${S.local ? `<button class="ghost" data-action="up-open">Open the Upscaled folder</button>` : ""}
+    </div>`);
+}
+
+function upscaleAction(a, el) {
+  const it = el.dataset.id ? upItem(el.dataset.id) : null;
+  switch (a) {
+    case "up-add": $("up-file").click(); return;
+    case "up-folder": upLoadFolder(); return;
+    case "up-one": if (it) upQueue([it.id]); return;
+    case "up-all": upQueue(UP.items.filter((x) => x.status === "ready").map((x) => x.id)); return;
+    case "up-del": if (it) { UP.items = UP.items.filter((x) => x !== it); upSave(); renderUpscale(); } return;
+    case "up-clear-done": UP.items = UP.items.filter((x) => x.status !== "done" && x.status !== "error"); upSave(); renderUpscale(); return;
+    case "up-clear":
+      if (UP.items.some((x) => x.status === "queued" || x.status === "working")) { toast("Wait for the queued files to finish (or stop the Queue) first."); return; }
+      UP.items = []; upSave(); renderUpscale(); return;
+    case "up-set": UP.set[el.dataset.k] = el.dataset.v; upSave(); renderUpscale(); return;
+    case "up-open": api("/longshot/open-folder", { method: "POST", body: { which: "output", project: P().slug, subfolder: `longshot/${P().slug}/Upscaled` } })
+      .catch((e) => toast(e.message)); return;
+  }
+}
+document.addEventListener("change", (e) => {
+  const el = e.target;
+  if (el.id === "up-file") { upAddFiles(el.files); el.value = ""; return; }
+  if (!el.dataset || el.dataset.up === undefined) return;
+  const k = el.dataset.up;
+  if (k === "sound") UP.set.sound = !!el.checked;
+  else if (k === "scale") UP.set.scale = Math.max(1, Math.min(4, Number(el.value) || 2));
+  else if (k === "rscale") UP.set.rscale = Number(el.value) === 4 ? 4 : 2;
+  else if (k === "vmult") UP.set.vmult = Math.max(2, Math.min(8, Number(el.value) || 2));
+  else if (k === "svscale") UP.set.svscale = Math.max(1, Math.min(4, Number(el.value) || 2));
+  else if (k === "detail") UP.set.detail = Math.max(0, Math.min(4, Number(el.value) || 0.4));
+  else UP.set[k] = el.value;
+  upSave();
+  renderUpscale();
+});
+$("up-folder") && $("up-folder").addEventListener("keydown", (e) => { if (e.key === "Enter") upLoadFolder(); });
+
 document.addEventListener("DOMContentLoaded", () => { setMode(IMG.mode); setItheater(IMG.theater); if (OD.open) toggleOutputs(true); setTimeout(pollDownloads, 2000); });
 
 /** The step bar of the Picture being rendered, without redrawing the list. */
@@ -14792,6 +15284,23 @@ function openRefView(id) {
   $("lightbox").hidden = false;
   showLightbox();
 }
+
+// 0.35.0: the compare line follows the mouse; F let go hides the original again
+document.addEventListener("keyup", (e) => {
+  if (e.key !== "f" && e.key !== "F") return;
+  for (const c of document.querySelectorAll("[data-icmp].orig-on")) c.classList.remove("orig-on");
+});
+window.addEventListener("blur", () => { for (const c of document.querySelectorAll("[data-icmp].orig-on")) c.classList.remove("orig-on"); });
+document.addEventListener("pointermove", (e) => {
+  const c = e.target.closest && e.target.closest("[data-icmp].slider");
+  if (!c) return;
+  const img = c.querySelector(".ipreview-img"), box = img.getBoundingClientRect();
+  // the picture inside its box (object-fit: contain), so the line meets the picture's own edges
+  const nw = img.naturalWidth || box.width, nh = img.naturalHeight || box.height;
+  const k = Math.min(box.width / nw, box.height / nh), w = nw * k, left = box.left + (box.width - w) / 2;
+  const x = Math.max(0, Math.min(1, (e.clientX - left) / w));
+  c.style.setProperty("--x", ((box.width - w) / 2 + x * w) / box.width * 100 + "%");
+});
 
 // 0.21.9: the Images Preview's large view, laid out like the Video side's Theater: the Preview panel
 // moves above the panels (full width), the rest of the Studio stays where it is.

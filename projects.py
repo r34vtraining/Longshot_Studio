@@ -21,7 +21,7 @@ import tempfile
 import time
 
 SLUG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-STUDIO_VERSION = "0.33.0"
+STUDIO_VERSION = "0.38.5"
 AUDIO_EXTENSIONS = {"mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma"}
 IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "avif"}
 VIDEO_EXTENSIONS = {"mp4", "mov", "webm", "mkv", "m4v", "avi"}
@@ -2518,3 +2518,119 @@ def adopt_output(input_dir, output_dir, slug, name, subfolder="", kind="images")
     with open(src, "rb") as fh:
         data = fh.read()
     return store_upload(input_dir, slug, name, data, kind)
+
+
+
+# ---------------------------------------------------------------------------
+# 0.37.0: the Upscale tab: any videos or pictures, upscaled with RTX Super Resolution or RelayVSR
+
+UPSCALE_INPUT = "longshot_upscale"          # input/longshot_upscale/<folder tag>/ (links to a folder's files)
+UPSCALE_SUBFOLDER = "Upscaled"              # output/longshot/<project>/Upscaled/
+
+
+def upscale_subfolder(slug):
+    return f"longshot/{slug}/{UPSCALE_SUBFOLDER}"
+
+
+def stage_folder(input_dir, folder, limit=500):
+    """The videos and pictures in a folder on this computer (not its subfolders), linked (or copied,
+    across drives) into input/longshot_upscale/<tag>/ so ComfyUI's loaders can read them."""
+    import shutil
+    folder = os.path.abspath(os.path.expanduser(str(folder or "").strip().strip('"').strip("'")))
+    if not os.path.isdir(folder):
+        raise ValueError("That folder doesn't exist on the ComfyUI computer.")
+    tag = hashlib.blake2b(folder.lower().encode("utf-8"), digest_size=5).hexdigest()
+    sub = f"{UPSCALE_INPUT}/{tag}"
+    dest = os.path.join(input_dir, UPSCALE_INPUT, tag)
+    os.makedirs(dest, exist_ok=True)
+    out = []
+    for name in sorted(os.listdir(folder), key=str.lower):
+        src = os.path.join(folder, name)
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        if not os.path.isfile(src) or ext not in VIDEO_EXTENSIONS | IMAGE_EXTENSIONS or name.startswith("."):
+            continue
+        target = os.path.join(dest, name)
+        try:
+            same = os.path.isfile(target) and os.path.getsize(target) == os.path.getsize(src) \
+                and int(os.path.getmtime(target)) == int(os.path.getmtime(src))
+        except OSError:
+            same = False
+        if not same:
+            if os.path.lexists(target):
+                os.remove(target)
+            try:
+                os.link(src, target)                 # same drive: no copy
+            except OSError:
+                shutil.copy2(src, target)
+        out.append({"name": name, "subfolder": sub, "kind": "video" if ext in VIDEO_EXTENSIONS else "image",
+                    "source": src})
+        if len(out) >= limit:
+            break
+    return {"folder": folder, "files": out}
+
+
+def _unique_path(folder, stem, ext):
+    path, n = os.path.join(folder, f"{stem}.{ext}"), 2
+    while os.path.exists(path):
+        path = os.path.join(folder, f"{stem}_{n}.{ext}")
+        n += 1
+    return path
+
+
+def finish_upscale(output_dir, slug, name, chunks, audios, ffmpeg="ffmpeg", run=None, keep_sound=True, source=None):
+    """The chunks of one upscaled video (Upscale Chunk files, in order) joined, its sound added
+    (Save Audio files), as output/longshot/<slug>/Upscaled/<name>.mp4. The work files go.
+    0.38.1: with `source` (the original video's path), its own sound is used instead: exact, with no
+    drift from the parts."""
+    import subprocess
+    run = run or (lambda cmd: subprocess.run(cmd, capture_output=True, timeout=3600))
+    if not is_slug(slug):
+        raise ValueError("Not a project slug.")
+    stem = re.sub(r"[^\w\- .()]+", "_", str(name or "video")).strip(" .")[:120] or "video"
+    root = os.path.realpath(output_dir)
+
+    def where(f):
+        if not isinstance(f, dict) or not f.get("filename"):
+            raise ValueError("A chunk file is missing.")
+        p = os.path.realpath(os.path.join(root, *str(f.get("subfolder") or "").replace("\\", "/").split("/"),
+                                          str(f["filename"])))
+        if not p.startswith(root + os.sep) or not os.path.isfile(p):
+            raise ValueError(f"The chunk {f.get('filename')} isn't there.")
+        return p
+    vids = [where(f) for f in chunks or []]
+    if not vids:
+        raise ValueError("No upscaled chunks to join.")
+    wavs = [where(f) for f in audios or []] if keep_sound else []
+    folder = os.path.join(output_dir, "longshot", slug, UPSCALE_SUBFOLDER)
+    os.makedirs(folder, exist_ok=True)
+    work = os.path.dirname(vids[0])
+    out = _unique_path(folder, stem, "mp4")
+    tmp = os.path.join(work, "joining_" + os.path.basename(out))
+
+    def listing(files, tag):
+        path = os.path.join(work, f"{stem}_{tag}.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            for f in files:
+                fh.write("file '" + f.replace("'", "'\\''") + "'\n")
+        return path
+    cmd = [ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", listing(vids, "v")]
+    if keep_sound and source and os.path.isfile(source):
+        cmd += ["-i", source, "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-shortest"]
+    elif wavs:
+        cmd += ["-f", "concat", "-safe", "0", "-i", listing(wavs, "a"), "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-shortest"]
+    else:
+        cmd += ["-map", "0:v:0", "-c", "copy"]
+    cmd += ["-movflags", "+faststart", tmp]
+    res = run(cmd)
+    if getattr(res, "returncode", 1) != 0 or not os.path.isfile(tmp):
+        err = getattr(res, "stderr", b"") or b""
+        raise RuntimeError("Joining the upscaled video failed: " +
+                           (err.decode("utf-8", "replace") if isinstance(err, bytes) else str(err))[-600:])
+    os.replace(tmp, out)
+    for f in vids + wavs + [os.path.join(work, f"{stem}_v.txt"), os.path.join(work, f"{stem}_a.txt")]:
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    return {"filename": os.path.basename(out), "subfolder": upscale_subfolder(slug), "type": "output"}

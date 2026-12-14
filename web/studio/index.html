@@ -39,6 +39,7 @@
     <div class="mode" id="mode" role="group" aria-label="Video or Images">
       <button data-action="mode" data-v="video" id="mode-video" aria-pressed="true" title="The film: Cast &amp; Scenes, Shots, the timeline">Video</button>
       <button data-action="mode" data-v="images" id="mode-images" aria-pressed="false" title="Still pictures with MiniMax-H3-Image, from the same project's references">Images</button>
+      <button data-action="mode" data-v="upscale" id="mode-upscale" aria-pressed="false" title="Upscale any videos or pictures with RTX Super Resolution or RelayVSR">Upscale</button>
     </div>
   </div>
   <div class="top-right">
@@ -196,6 +197,8 @@
           <label class="export-up" title="RTX upscale factor (also used by Output final upscaled)"><select id="tl-export-scale" data-vsr="scale"><option value="1.5">1.5×</option><option value="2">2×</option><option value="3">3×</option><option value="4">4×</option></select></label>
           <label class="export-up" title="RTX quality (also used by Output final upscaled)"><select id="tl-export-quality" data-vsr="quality"><option>LOW</option><option>MEDIUM</option><option>HIGH</option><option>ULTRA</option></select></label>
           <label class="export-up" title="Upscale each approved clip with RelayVSR instead (ComfyUI 0.45.0+: sharper, about 3× slower than RTX). Needs relayvsr_x2_lightx2v_int8_convrot.safetensors in models/diffusion_models and relayvsr_flash_vae_x2_fp32.safetensors in models/vae, from huggingface.co/Comfy-Org/RelayVSR."><input type="checkbox" id="tl-export-relay"> RelayVSR</label>
+          <label class="export-up export-relay-detail" title="×2 or ×4: each uses its own RelayVSR model and VAE, switched on their own. Changing it re-exports the RelayVSR clips.">Upscale <select id="tl-export-relay-scale"><option value="2">×2</option><option value="4">×4</option></select></label>
+          <span class="export-up small" id="tl-relay-missing" hidden></span>
           <label class="export-up export-relay-detail" title="How much detail RelayVSR adds (VSR Decode's Detail). Higher is sharper but shows a pulse every keyframe (about every 0.6 s); 0.4 hides it. Changing it re-exports the RelayVSR clips.">Detail <input type="number" id="tl-export-relay-detail" min="0" max="2" step="0.05" style="width:56px"></label>
           <label class="export-up export-relay-detail" title="Every this many clips, ComfyUI drops what it has cached and frees system RAM, so a long RelayVSR export doesn't fill memory. The RelayVSR model is then read again (10–40 s). 0: never. 4 suits most machines; with 64 GB or more, 8–10.">Free RAM every <input type="number" id="tl-export-relay-free" min="0" max="100" step="1" style="width:48px"> clips</label>
           <label class="export-up export-stems" title="Also split each exported clip's sound into its dialogue and the rest (sound effects, ambience): Approved_Audio/Dialogue/&lt;clip&gt;_dialogue.wav and Approved_Audio/SFX/&lt;clip&gt;_sfx.wav, same length (MelBand RoFormer)."><input type="checkbox" id="tl-export-stems"> Stems</label>
@@ -351,6 +354,15 @@
       <div id="ipreview"></div>
     </div>
     <div class="irender" id="irender"></div>      <!-- 0.27.11: Render the active Picture -->
+    <div class="panel" id="ilora-panel">      <!-- 0.36.0: the Images side's LoRAs -->
+      <div class="fold-row">
+        <button class="fold" data-action="toggle" data-key="iloraOpen" id="ilora-toggle" aria-expanded="false" aria-controls="iloras-box">
+          <span class="head-left"><span class="h2">LoRAs</span><span class="warn-tag">⚠ all pictures</span><span class="muted small" id="ilora-summary"></span></span>
+        </button>
+        <button class="fold chev-btn" data-action="toggle" data-key="iloraOpen" aria-controls="iloras-box" tabindex="-1"><span class="muted chev" id="ilora-chev">Show ▾</span></button>
+      </div>
+      <div id="iloras-box" hidden></div>
+    </div>
     <div class="panel" id="iset-panel">
       <div class="panel-head fold-row">
         <button class="fold" data-action="toggle" data-key="isetOpen" id="iset-toggle" aria-expanded="true" aria-controls="iset">
@@ -362,6 +374,35 @@
       <div id="iset"></div>
     </div>
     <div id="iqueue-slot"></div>
+  </aside>
+</main>
+
+<!-- 0.37.0: Upscale: any videos or pictures (dropped, or a folder on this computer), upscaled -->
+<main class="cols" id="upscale-main" hidden>
+  <section class="col-left">
+    <div class="panel" id="upfiles-panel">
+      <div class="panel-head">
+        <div class="head-left"><h2>Files to upscale</h2><span class="muted small" id="upfiles-summary"></span></div>
+        <div class="head-right">
+          <button class="ghost sm" data-action="up-add" title="Choose videos or pictures to add">＋ Files</button>
+          <button class="ghost sm" data-action="up-clear-done" title="Remove finished and failed files from the list">Clear finished</button>
+          <button class="ghost sm" data-action="up-clear" title="Empty the list (the upscaled files stay)">Clear all</button>
+        </div>
+      </div>
+      <div class="up-folder">
+        <input type="text" id="up-folder" placeholder="Or a folder on the ComfyUI computer, e.g. D:\Videos\Shots" spellcheck="false" aria-label="Folder">
+        <button class="ghost sm" data-action="up-folder" title="Add every video and picture in that folder (not its subfolders). Empty: choose the folder in a window">Load folder</button>
+      </div>
+      <input type="file" id="up-file" multiple accept="video/*,image/*" hidden>
+      <div id="up-list"></div>
+    </div>
+  </section>
+  <aside class="col-right">
+    <div class="panel" id="upset-panel">
+      <div class="panel-head"><div class="head-left"><h2>Upscale</h2><span class="muted small" id="upset-summary"></span></div></div>
+      <div id="upset"></div>
+    </div>
+    <div id="uqueue-slot"></div>
   </aside>
 </main>
 

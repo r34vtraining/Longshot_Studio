@@ -1646,3 +1646,37 @@ input:not([type=checkbox]):not([type=radio]):not([type=range]):focus, select:foc
 
 /* 0.32.1: a Shot rendering again shows its last finished take, marked as the earlier one */
 .tl-block.prior .tl-pick { opacity: .75; border-style: dashed; }
+
+/* 0.35.0: an edited result over its original: Slider (a line that follows the mouse) or Hold F */
+.icmp { position: relative; }
+.icmp .icmp-orig { position: absolute; inset: 0; height: 100%; border-color: transparent; background: transparent; pointer-events: none; }
+.icmp.hold .icmp-orig { opacity: 0; }
+.icmp.hold.orig-on .icmp-orig { opacity: 1; }
+.icmp.slider .icmp-orig { clip-path: inset(0 calc(100% - var(--x)) 0 0); }
+.icmp.slider { cursor: ew-resize; }
+.icmp-line { position: absolute; top: 0; bottom: 0; left: var(--x); width: 2px; margin-left: -1px; background: rgba(255,255,255,.85); box-shadow: 0 0 0 1px rgba(0,0,0,.35); pointer-events: none; }
+.icmp-tag { position: absolute; top: 8px; padding: 2px 8px; border-radius: 999px; font-size: 11px; background: rgba(0,0,0,.55); color: #fff; pointer-events: none; }
+.icmp-tag.l { left: 8px; }
+.icmp-tag.r { right: 8px; }
+.icmp-tag.hold { left: 8px; opacity: 0; }
+.icmp.hold.orig-on .icmp-tag.hold { opacity: 1; }
+#ipreview-panel.drop-target { outline: 2px dashed var(--amber); outline-offset: -6px; }
+
+/* 0.37.0: the Upscale tab */
+.up-folder { display: flex; gap: 8px; margin: 10px 0 12px; }
+.up-folder input { flex: 1; min-width: 0; }
+.up-rows { display: flex; flex-direction: column; gap: 6px; }
+.up-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--line, rgba(255,255,255,.08)); border-radius: 10px; }
+.up-main { flex: 1; min-width: 0; }
+.up-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.up-state { min-width: 92px; text-align: right; opacity: .8; }
+.up-row.st-done .up-state { color: var(--green, #6c6); opacity: 1; }
+.up-row.st-error .up-state { color: var(--red, #e66); opacity: 1; }
+.up-row.st-working .up-state { color: var(--amber, #eb5); opacity: 1; }
+.up-empty { padding: 28px 12px; text-align: center; border: 2px dashed var(--line, rgba(255,255,255,.12)); border-radius: 12px; }
+#upfiles-panel.drop-target { outline: 2px dashed var(--amber); outline-offset: -6px; }
+.up-method { display: flex; width: 100%; }
+.up-method > button { flex: 1 1 0; justify-content: center; text-align: center; }
+/* 0.37.4: the Upscale list scrolls past 15 files (rows of a fixed height, 6 px apart) */
+.up-row { box-sizing: border-box; height: 56px; flex: none; }
+.up-rows { max-height: calc(15 * 56px + 14 * 6px); overflow-y: auto; padding-right: 4px; overscroll-behavior: contain; }
